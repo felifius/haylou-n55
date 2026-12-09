@@ -60,13 +60,17 @@ pub fn log(msg: &str) {
 
 /// Canal Fast Pair (10) aberto em segundo plano: o fone manda a bateria E/D/estojo
 /// ao conectar e sempre que ela muda. Se cair, reconecta.
-fn fastpair_loop(mac: u64, shared: Shared, on_change: Option<OnChange>, stop: Arc<std::sync::atomic::AtomicBool>, slot: Arc<Mutex<Option<Arc<Socket>>>>) {
+fn fastpair_loop(mac: u64, shared: Shared, on_change: Option<OnChange>, stop: Arc<std::sync::atomic::AtomicBool>, slot: Arc<Mutex<Option<Arc<Socket>>>>, mut first: Option<Arc<Socket>>) {
     let alive = || !stop.load(Ordering::Relaxed) && shared.0.lock().unwrap().connected;
     let mut attempt = 0u32;
     while alive() {
         attempt += 1;
-        let sock = match Socket::connect(mac, p::FASTPAIR_CHANNEL) {
-            Ok(s) => Arc::new(s),
+        let opened = match first.take() {
+            Some(s) => Ok(s),
+            None => Socket::connect(mac, p::FASTPAIR_CHANNEL).map(Arc::new),
+        };
+        let sock = match opened {
+            Ok(s) => s,
             Err(e) => {
                 log(&format!("fastpair: connect falhou (tentativa {attempt}): {e}"));
                 for _ in 0..(if attempt < 4 { 5 } else { 30 }) {
@@ -141,6 +145,17 @@ pub fn read_fastpair(mac: u64) -> io::Result<p::FastPairInfo> {
 impl Device {
     pub fn connect(mac: u64, on_change: Option<OnChange>) -> io::Result<Device> {
         let shared: Shared = Arc::new((Mutex::new(State::default()), Condvar::new()));
+        // O canal Fast Pair (10) precisa abrir ANTES do 11: na v1.1 foi assim que a bateria E/D apareceu.
+        let fp_first = match Socket::connect(mac, p::FASTPAIR_CHANNEL) {
+            Ok(s) => {
+                log("fastpair: canal 10 aberto antes do 11");
+                Some(Arc::new(s))
+            }
+            Err(e) => {
+                log(&format!("fastpair: canal 10 falhou antes do 11: {e}"));
+                None
+            }
+        };
         let sock = Arc::new(Socket::connect(mac, p::HOP_CHANNEL)?);
         log("hop: canal 11 aberto");
         shared.0.lock().unwrap().connected = true;
@@ -149,7 +164,7 @@ impl Device {
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let fp_sock = Arc::new(Mutex::new(None));
         let (sh3, st3, fs3) = (shared.clone(), stop.clone(), fp_sock.clone());
-        std::thread::spawn(move || fastpair_loop(mac, sh3, on_change, st3, fs3));
+        std::thread::spawn(move || fastpair_loop(mac, sh3, on_change, st3, fs3, fp_first));
         Ok(Device { mac, sock, shared, sn: AtomicU8::new(0), stop, fp_sock })
     }
 

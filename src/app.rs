@@ -29,8 +29,7 @@ const ON_ACCENT: Color32 = Color32::from_rgb(0x00, 0x00, 0x00);
 const YELLOW: Color32 = Color32::from_rgb(0xFC, 0xE1, 0x00);
 const RED: Color32 = Color32::from_rgb(0xFF, 0x99, 0xA4);
 // glifos da fonte de ícones do Windows (Segoe Fluent Icons / MDL2), os mesmos da Game Bar
-const IC_PIN: &str = "\u{E718}";
-const IC_PINNED: &str = "\u{E840}";
+const IC_MIN: &str = "\u{E921}";
 const IC_CLOSE: &str = "\u{E8BB}";
 const IC_CHEVRON: &str = "\u{E76C}";
 
@@ -66,7 +65,7 @@ pub struct App {
     mode: Mode,
     applied: Option<Mode>,
     popup_until: Instant,
-    pinned: bool,
+    pending: Option<(u8, u8, Instant)>,
     was_focused: bool,
     shown_at: Instant,
     hotkey_label: String,
@@ -319,7 +318,7 @@ impl App {
             mode: if start_hidden { Mode::Hidden } else { Mode::Panel },
             applied: None,
             popup_until: Instant::now(),
-            pinned: false,
+            pending: None,
             was_focused: false,
             shown_at: Instant::now(),
             hotkey_label,
@@ -336,7 +335,9 @@ impl App {
         }
     }
 
-    fn set(&self, attr: u8, value: u8, ordinal: u8) {
+    /// Manda o comando e já mostra a escolha (`shown` = valor que o fone vai reportar) até ele confirmar.
+    fn set(&mut self, attr: u8, value: u8, ordinal: u8, shown: u8) {
+        self.pending = Some((ordinal, shown, Instant::now()));
         self.tx.send(Cmd::Set { attr, value, ordinal }).ok();
     }
 
@@ -352,11 +353,14 @@ impl App {
         match self.mode {
             Mode::Hidden => ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false)),
             Mode::Popup => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(POPUP));
                 ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(r - POPUP.x - 12.0, b - POPUP.y - 12.0)));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             }
             Mode::Panel => {
+                // janela normal: não fica por cima de tudo nem some ao clicar fora
+                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(PANEL));
                 ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(r - PANEL.x - 24.0, t + 80.0)));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -396,9 +400,10 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if let Ok(m) = std::env::var("HAYLOU_DEMO") {
             // prévia de layout sem fone: HAYLOU_DEMO=popup|panel
-            self.mode = if m == "popup" { Mode::Popup } else { Mode::Panel };
-            self.apply_mode(ctx);
-            return;
+            if self.applied.is_none() {
+                self.mode = if m == "popup" { Mode::Popup } else { Mode::Panel };
+                self.popup_until = Instant::now() + Duration::from_secs(60);
+            }
         }
         while let Ok(ev) = self.events.try_recv() {
             match ev {
@@ -435,14 +440,6 @@ impl eframe::App for App {
         let hovered = ctx.input(|i| i.pointer.has_pointer());
         if self.mode == Mode::Popup && !hovered && Instant::now() > self.popup_until {
             self.mode = Mode::Hidden;
-        }
-        if self.mode == Mode::Panel && !self.pinned {
-            let focused = ctx.input(|i| i.viewport().focused).unwrap_or(false);
-            if focused {
-                self.was_focused = true;
-            } else if self.was_focused && self.shown_at.elapsed() > Duration::from_millis(400) {
-                self.mode = Mode::Hidden; // clicou fora: fecha, como a Game Bar
-            }
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.mode = Mode::Hidden;
@@ -661,30 +658,28 @@ fn toggle(ui: &mut egui::Ui, on: bool) -> bool {
 
 impl App {
     /// Barra de título: logo + nome, e à direita pin/fechar. Arrastável.
-    fn title_bar(&mut self, ui: &mut egui::Ui, title: &str, show_pin: bool) {
-        let head = ui.horizontal(|ui| {
-            ui.set_height(34.0);
-            if let Some(t) = &self.logo {
-                ui.add(egui::Image::new(t).fit_to_exact_size(Vec2::splat(16.0)));
-            }
-            ui.label(RichText::new(title).size(14.0));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                if title_button(ui, IC_CLOSE, 10.0, TEXT, "Fechar") {
-                    self.mode = Mode::Hidden;
-                }
-                if show_pin {
-                    let (g, tip) = if self.pinned { (IC_PINNED, "Desafixar") } else { (IC_PIN, "Fixar na tela") };
-                    if title_button(ui, g, 14.0, TEXT, tip) {
-                        self.pinned = !self.pinned;
-                    }
-                }
-            });
-        });
-        let drag = ui.interact(head.response.rect, ui.scope_id().with("drag"), egui::Sense::drag());
+    /// Barra de título: logo + nome; à direita minimizar/fechar. Arrastável.
+    /// A área de arrasto é criada ANTES dos botões, para os botões ficarem por cima e receberem o clique.
+    fn title_bar(&mut self, ui: &mut egui::Ui, title: &str, panel: bool) {
+        let w = ui.available_width();
+        let (rect, drag) = ui.allocate_exact_size(Vec2::new(w, 34.0), egui::Sense::click_and_drag());
         if drag.drag_started() {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
+        let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        if let Some(t) = &self.logo {
+            inner.add(egui::Image::new(t).fit_to_exact_size(Vec2::splat(16.0)));
+        }
+        inner.label(RichText::new(title).size(14.0));
+        inner.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            if title_button(ui, IC_CLOSE, 10.0, TEXT, if panel { "Fechar (continua na bandeja)" } else { "Fechar" }) {
+                self.mode = Mode::Hidden;
+            }
+            if panel && title_button(ui, IC_MIN, 10.0, TEXT, "Minimizar para a bandeja") {
+                self.mode = Mode::Hidden;
+            }
+        });
     }
 
     fn popup_ui(&mut self, ui: &mut egui::Ui, st: &device::State) {
@@ -702,6 +697,16 @@ impl App {
     }
 
     fn panel_ui(&mut self, ui: &mut egui::Ui, st: &device::State, err: Option<String>) {
+        let mut st2 = st.clone();
+        if let Some((ord, v, t)) = self.pending {
+            if t.elapsed() < Duration::from_secs(4) && st.values.get(&ord) != Some(&v) {
+                st2.values.insert(ord, v);
+                ui.ctx().request_repaint_after(Duration::from_millis(200));
+            } else {
+                self.pending = None;
+            }
+        }
+        let st = &st2;
         self.title_bar(ui, "Haylou N55", true);
 
         if !st.connected {
@@ -726,7 +731,7 @@ impl App {
         egui::Grid::new("anc").num_columns(2).spacing([6.0, 6.0]).show(ui, |ui| {
             for (i, a) in Anc::ALL.iter().enumerate() {
                 if tile(ui, a.name(), cur == Some(*a), w, 40.0) {
-                    self.set(p::ATTR_ANC, *a as u8, p::ORD_ANC);
+                    self.set(p::ATTR_ANC, *a as u8, p::ORD_ANC, *a as u8);
                 }
                 if i % 2 == 1 {
                     ui.end_row();
@@ -747,7 +752,7 @@ impl App {
                 ui.add_space(10.0);
                 ui.label(RichText::new(if game { "Ligado" } else { "Desligado" }).size(13.0));
                 if toggle(ui, game) {
-                    self.set(p::ATTR_GAME, (!game) as u8, p::ORD_GAME);
+                    self.set(p::ATTR_GAME, (!game) as u8, p::ORD_GAME, (!game) as u8);
                 }
             });
         });
@@ -757,7 +762,7 @@ impl App {
         section(ui, "Equalizador");
         let cur_eq = st.values.get(&p::ORD_EQ).copied();
         let label = cur_eq.map(|v| p::eq_name(v)).unwrap_or("—");
-        let mut pick: Option<u8> = None;
+        let mut pick: Option<(u8, u8)> = None;
         egui::ComboBox::from_id_salt("eq")
             .width(ui.available_width() - 8.0)
             .height(260.0)
@@ -765,12 +770,12 @@ impl App {
             .show_ui(ui, |ui| {
                 for (name, wv, r) in p::EQ_PRESETS {
                     if ui.selectable_label(cur_eq == Some(r), RichText::new(name).size(14.0)).clicked() {
-                        pick = Some(wv);
+                        pick = Some((wv, r));
                     }
                 }
             });
-        if let Some(wv) = pick {
-            self.set(p::ATTR_EQ, wv, p::ORD_EQ);
+        if let Some((wv, r)) = pick {
+            self.set(p::ATTR_EQ, wv, p::ORD_EQ, r);
         }
         if cur_eq == Some(p::EQ_CUSTOM_READ) {
             ui.label(RichText::new("O personalizado é ajustado no app do celular").color(DIM).size(11.0));
@@ -778,7 +783,7 @@ impl App {
 
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
             let hk = if self.hotkey_label.is_empty() { "Ícone da bandeja".to_string() } else { self.hotkey_label.clone() };
-            ui.label(RichText::new(format!("{hk} abre e fecha  ·  Esc fecha")).color(DIM).size(11.0));
+            ui.label(RichText::new(format!("{hk} abre e fecha  ·  o app continua na bandeja")).color(DIM).size(11.0));
         });
     }
 }
