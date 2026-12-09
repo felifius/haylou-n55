@@ -111,8 +111,14 @@ jobs:
         with:
           name: haylou-n55-windows
           path: dist
-      - name: Release (só em tag v*)
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Release (cada push na main vira uma versão para baixar)
+        if: github.event_name != 'pull_request'
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('build-{0}', github.run_number) }}
+          name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('Haylou N55 (build {0})', github.run_number) }}
+          target_commitish: ${{ github.sha }}
+          make_latest: true
+          body: |
+            Baixe `haylou-n55-windows.zip`, extraia e rode `instalar.bat`.
           files: haylou-n55-windows.zip
