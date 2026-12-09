@@ -24,11 +24,19 @@ Start-Process powershell -Verb RunAs -Wait -ArgumentList "-NoProfile", "-Executi
 # 3) widget
 Write-Host "3/4 Instalando o widget da Game Bar"
 Get-ChildItem (Join-Path $here "widget\deps") -Include *.appx, *.msix -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
-    try { Add-AppxPackage -Path $_.FullName -ErrorAction Stop } catch { Write-Host "   (dependência $($_.Exception.Message.Split([char]10)[0]))" -ForegroundColor DarkGray }
+    # se já estiver instalada (ou em uso), tudo bem: o Windows já tem essa dependência
+    try { Add-AppxPackage -Path $_.FullName -ErrorAction Stop } catch { }
 }
 $pkg = Get-ChildItem (Join-Path $here "widget") -Include *.msix, *.appx | Select-Object -First 1
 if (-not $pkg) { $pkg = Get-ChildItem (Join-Path $here "widget") -Filter *.msix | Select-Object -First 1 }
-Add-AppxPackage -Path $pkg.FullName -ForceApplicationShutdown -ForceUpdateFromAnyVersion
+try {
+    Add-AppxPackage -Path $pkg.FullName -ForceApplicationShutdown -ForceUpdateFromAnyVersion -ErrorAction Stop
+} catch {
+    # mesma versão com conteúdo diferente (0x80073CFB): remove a antiga e instala de novo
+    Write-Host "   removendo a versão anterior do widget e instalando de novo"
+    Get-AppxPackage $pkgName | Remove-AppxPackage
+    Add-AppxPackage -Path $pkg.FullName -ForceApplicationShutdown
+}
 $pfn = (Get-AppxPackage $pkgName).PackageFamilyName
 Write-Host "   instalado: $pfn"
 

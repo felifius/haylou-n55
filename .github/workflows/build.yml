@@ -68,6 +68,10 @@ jobs:
       - name: Compilar e empacotar o widget
         shell: pwsh
         run: |
+          # cada build ganha versão própria (1.2.<número do build>.0), senão o Windows recusa atualizar
+          $m = "widget\HaylouN55Widget\Package.appxmanifest"
+          (Get-Content $m -Raw) -replace '(<Identity [^>]*Version=")(\d+)\.(\d+)\.\d+\.0"', ('${1}${2}.${3}.' + $env:GITHUB_RUN_NUMBER + '.0"') | Set-Content $m -Encoding utf8
+          Select-String -Path $m -Pattern '<Identity'
           & $env:MSBUILD widget\HaylouN55Widget.sln /restore /m /v:minimal `
             /p:Configuration=Release /p:Platform=x64 /p:TargetPlatformVersion=$env:TPV `
             /p:AppxPackageSigningEnabled=true /p:PackageCertificateThumbprint=$env:THUMB `
