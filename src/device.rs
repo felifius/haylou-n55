@@ -40,6 +40,83 @@ pub struct Device {
     sock: Arc<Socket>,
     shared: Shared,
     sn: AtomicU8,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    fp_sock: Arc<Mutex<Option<Arc<Socket>>>>,
+}
+
+/// Registro simples em %APPDATA%\haylou-n55\log.txt (ajuda a diagnosticar no PC do usuário).
+pub fn log(msg: &str) {
+    use std::io::Write;
+    let path = config_path().with_file_name("log.txt");
+    let _ = std::fs::create_dir_all(path.parent().unwrap());
+    if std::fs::metadata(&path).map(|m| m.len() > 512 * 1024).unwrap_or(false) {
+        let _ = std::fs::remove_file(&path);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let _ = writeln!(f, "{t} {msg}");
+    }
+}
+
+/// Canal Fast Pair (10) aberto em segundo plano: o fone manda a bateria E/D/estojo
+/// ao conectar e sempre que ela muda. Se cair, reconecta.
+fn fastpair_loop(mac: u64, shared: Shared, on_change: Option<OnChange>, stop: Arc<std::sync::atomic::AtomicBool>, slot: Arc<Mutex<Option<Arc<Socket>>>>) {
+    let alive = || !stop.load(Ordering::Relaxed) && shared.0.lock().unwrap().connected;
+    let mut attempt = 0u32;
+    while alive() {
+        attempt += 1;
+        let sock = match Socket::connect(mac, p::FASTPAIR_CHANNEL) {
+            Ok(s) => Arc::new(s),
+            Err(e) => {
+                log(&format!("fastpair: connect falhou (tentativa {attempt}): {e}"));
+                for _ in 0..(if attempt < 4 { 5 } else { 30 }) {
+                    if !alive() { return; }
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                continue;
+            }
+        };
+        log("fastpair: canal 10 aberto");
+        let _ = sock.set_read_timeout(Some(Duration::from_millis(1000)));
+        *slot.lock().unwrap() = Some(sock.clone());
+        let mut data: Vec<u8> = vec![];
+        let mut buf = [0u8; 512];
+        while alive() {
+            match sock.recv(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    log(&format!("fastpair rx: {}", p::hex(&buf[..n])));
+                    data.extend_from_slice(&buf[..n]);
+                    let mut i = 0;
+                    let mut changed = false;
+                    while i + 4 <= data.len() {
+                        let len = ((data[i + 2] as usize) << 8) | data[i + 3] as usize;
+                        if i + 4 + len > data.len() { break; }
+                        let (g, c, v) = (data[i], data[i + 1], &data[i + 4..i + 4 + len]);
+                        if g == 0x03 && c == 0x03 {
+                            shared.0.lock().unwrap().fastpair = Some(p::fastpair_battery(v));
+                            changed = true;
+                        } else if g == 0x03 && c == 0x09 {
+                            shared.0.lock().unwrap().firmware = Some(String::from_utf8_lossy(v).into_owned());
+                            changed = true;
+                        }
+                        i += 4 + len;
+                    }
+                    data.drain(..i);
+                    if data.len() > 4096 { data.clear(); }
+                    if changed {
+                        if let Some(f) = &on_change { f(); }
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::TimedOut || e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) => { log(&format!("fastpair: leitura caiu: {e}")); break; }
+            }
+        }
+        sock.shutdown();
+        *slot.lock().unwrap() = None;
+        attempt = 0;
+        std::thread::sleep(Duration::from_secs(3));
+    }
 }
 
 /// Lê o que o fone manda no canal Fast Pair logo ao conectar.
@@ -64,16 +141,16 @@ pub fn read_fastpair(mac: u64) -> io::Result<p::FastPairInfo> {
 impl Device {
     pub fn connect(mac: u64, on_change: Option<OnChange>) -> io::Result<Device> {
         let shared: Shared = Arc::new((Mutex::new(State::default()), Condvar::new()));
-        if let Ok(fp) = read_fastpair(mac) {
-            let mut st = shared.0.lock().unwrap();
-            st.fastpair = fp.battery;
-            st.firmware = fp.firmware;
-        }
         let sock = Arc::new(Socket::connect(mac, p::HOP_CHANNEL)?);
+        log("hop: canal 11 aberto");
         shared.0.lock().unwrap().connected = true;
-        let (s2, sh2) = (sock.clone(), shared.clone());
-        std::thread::spawn(move || reader(s2, sh2, on_change));
-        Ok(Device { mac, sock, shared, sn: AtomicU8::new(0) })
+        let (s2, sh2, oc2) = (sock.clone(), shared.clone(), on_change.clone());
+        std::thread::spawn(move || reader(s2, sh2, oc2));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fp_sock = Arc::new(Mutex::new(None));
+        let (sh3, st3, fs3) = (shared.clone(), stop.clone(), fp_sock.clone());
+        std::thread::spawn(move || fastpair_loop(mac, sh3, on_change, st3, fs3));
+        Ok(Device { mac, sock, shared, sn: AtomicU8::new(0), stop, fp_sock })
     }
 
     fn next_sn(&self) -> u8 {
@@ -118,6 +195,10 @@ impl Device {
     }
 
     pub fn close(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(s) = self.fp_sock.lock().unwrap().take() {
+            s.shutdown();
+        }
         self.sock.shutdown();
     }
 }

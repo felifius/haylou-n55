@@ -12,16 +12,27 @@ use std::time::{Duration, Instant};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-const POPUP: Vec2 = Vec2::new(380.0, 236.0);
-const PANEL: Vec2 = Vec2::new(340.0, 400.0);
-const BG: Color32 = Color32::from_rgb(0x24, 0x25, 0x29);
-const LINE: Color32 = Color32::from_rgb(0x3A, 0x3C, 0x42);
-const DIM: Color32 = Color32::from_rgb(0xA7, 0xAB, 0xB3);
-const ACCENT: Color32 = Color32::from_rgb(0x60, 0xA5, 0xFA);
-const ON_ACCENT: Color32 = Color32::from_rgb(0x0B, 0x12, 0x20);
-const GREEN: Color32 = Color32::from_rgb(0x4A, 0xDE, 0x80);
-const YELLOW: Color32 = Color32::from_rgb(0xFB, 0xBF, 0x24);
-const RED: Color32 = Color32::from_rgb(0xF8, 0x71, 0x71);
+const POPUP: Vec2 = Vec2::new(360.0, 214.0);
+const PANEL: Vec2 = Vec2::new(340.0, 468.0);
+// cores da Xbox Game Bar (tema escuro do Windows 11)
+const BG: Color32 = Color32::from_rgb(0x20, 0x20, 0x20);
+const BORDER: Color32 = Color32::from_rgb(0x3A, 0x3A, 0x3A);
+const CARD: Color32 = Color32::from_rgb(0x2D, 0x2D, 0x2D);
+const CARD_HOVER: Color32 = Color32::from_rgb(0x38, 0x38, 0x38);
+const CARD_LINE: Color32 = Color32::from_rgb(0x3D, 0x3D, 0x3D);
+const SEP: Color32 = Color32::from_rgb(0x33, 0x33, 0x33);
+const TRACK: Color32 = Color32::from_rgb(0x3A, 0x3A, 0x3A);
+const TEXT: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
+const DIM: Color32 = Color32::from_rgb(0x9E, 0x9E, 0x9E);
+const ACCENT: Color32 = Color32::from_rgb(0x4C, 0xC2, 0xFF);
+const ON_ACCENT: Color32 = Color32::from_rgb(0x00, 0x00, 0x00);
+const YELLOW: Color32 = Color32::from_rgb(0xFC, 0xE1, 0x00);
+const RED: Color32 = Color32::from_rgb(0xFF, 0x99, 0xA4);
+// glifos da fonte de ícones do Windows (Segoe Fluent Icons / MDL2), os mesmos da Game Bar
+const IC_PIN: &str = "\u{E718}";
+const IC_PINNED: &str = "\u{E840}";
+const IC_CLOSE: &str = "\u{E8BB}";
+const IC_CHEVRON: &str = "\u{E76C}";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Mode {
@@ -64,6 +75,7 @@ pub struct App {
     tray_tip: String,
     tray_level: u8,
     autostart_item: Option<CheckMenuItem>,
+    logo: Option<egui::TextureHandle>,
 }
 
 // ───────── conexão em segundo plano ─────────
@@ -83,7 +95,7 @@ fn worker(rx: Receiver<Cmd>, sh: Arc<Mutex<Shared>>, ctx: egui::Context) {
                     match Device::connect(mac, Some(on_change)) {
                         Ok(d) => {
                             let d = Arc::new(d);
-                            let _ = d.refresh_wait(Duration::from_secs(3));
+                            let _ = d.refresh(); // a resposta chega pelo leitor e redesenha
                             let mut s = sh.lock().unwrap();
                             s.device = Some(d);
                             s.popup_request = true;
@@ -94,10 +106,10 @@ fn worker(rx: Receiver<Cmd>, sh: Arc<Mutex<Shared>>, ctx: egui::Context) {
                 }
                 Err(e) => sh.lock().unwrap().last_error = Some(e),
             }
-            next_try = Instant::now() + Duration::from_secs(8);
+            next_try = Instant::now() + Duration::from_secs(3);
             ctx.request_repaint();
         }
-        match rx.recv_timeout(Duration::from_secs(if connected { 30 } else { 4 })) {
+        match rx.recv_timeout(Duration::from_secs(if connected { 30 } else { 1 })) {
             Ok(Cmd::Set { attr, value, ordinal }) => {
                 if let Some(d) = sh.lock().unwrap().device.clone() {
                     let _ = d.set_confirm(attr, value, ordinal);
@@ -172,47 +184,29 @@ fn start_bridge(sh: Arc<Mutex<Shared>>, tx: Sender<Cmd>, ctx: egui::Context) {
 
 // ───────── ícone da bandeja (desenhado em código) ─────────
 fn tray_icon_rgba(level: u8) -> tray_icon::Icon {
+    // fones desenhados em assets/tray32.rgba + ponto de status no meio (cor = bateria do lado mais fraco)
     let n = 32usize;
-    let mut px = vec![0u8; n * n * 4];
-    let col = match level {
-        0 => [0xA7, 0xAB, 0xB3],
-        1 => [0x4A, 0xDE, 0x80],
-        2 => [0xFB, 0xBF, 0x24],
-        _ => [0xF8, 0x71, 0x71],
-    };
-    let mut put = |x: usize, y: usize, c: [u8; 3]| {
-        if x < n && y < n {
-            let i = (y * n + x) * 4;
-            px[i..i + 4].copy_from_slice(&[c[0], c[1], c[2], 255]);
+    let mut px = include_bytes!("../assets/tray32.rgba").to_vec();
+    if level == 0 {
+        for a in px.iter_mut().skip(3).step_by(4) {
+            *a /= 2; // desconectado: ícone apagado
         }
-    };
-    let white = [0xF3, 0xF3, 0xF3];
-    // arco do fone
-    for y in 0..n {
-        for x in 0..n {
-            let (dx, dy) = (x as f32 - 15.5, y as f32 - 16.0);
-            let d = (dx * dx + dy * dy).sqrt();
-            if (10.5..13.0).contains(&d) && dy < 2.0 {
-                put(x, y, white);
-            }
-        }
-    }
-    // conchas
-    for y in 15..28 {
-        for x in 2..9 {
-            put(x, y, white);
-        }
-        for x in 23..30 {
-            put(x, y, white);
-        }
-    }
-    // ponto de status (bateria do lado mais fraco)
-    for y in 19..32 {
-        for x in 19..32 {
-            let (dx, dy) = (x as f32 - 25.0, y as f32 - 25.5);
-            let d = (dx * dx + dy * dy).sqrt();
-            if d < 6.5 {
-                put(x, y, if d < 5.0 { col } else { [0x1C, 0x1D, 0x20] });
+    } else {
+        let col = match level {
+            1 => [0x6C, 0xCB, 0x5F],
+            2 => [0xFC, 0xE1, 0x00],
+            _ => [0xFF, 0x99, 0xA4],
+        };
+        for y in 0..n {
+            for x in 0..n {
+                let (dx, dy) = (x as f32 - 15.5, y as f32 - 24.5);
+                let d = (dx * dx + dy * dy).sqrt();
+                let i = (y * n + x) * 4;
+                if d < 4.2 {
+                    px[i..i + 4].copy_from_slice(&[col[0], col[1], col[2], 255]);
+                } else if d < 4.9 {
+                    px[i + 3] = (px[i + 3] as f32 * (d - 4.2) / 0.7) as u8;
+                }
             }
         }
     }
@@ -232,7 +226,7 @@ fn battery_level(b: &p::Battery) -> u8 {
 fn pct_color(v: Option<u8>) -> Color32 {
     match v {
         None => DIM,
-        Some(v) if v > 35 => GREEN,
+        Some(v) if v > 35 => ACCENT,
         Some(v) if v > 15 => YELLOW,
         Some(_) => RED,
     }
@@ -270,48 +264,53 @@ impl App {
             }));
         }
 
-        // bandeja
-        let menu = Menu::new();
-        let open = MenuItem::new("Abrir painel", true, None);
-        let auto = CheckMenuItem::new("Iniciar com o Windows", true, sys::autostart_enabled(), None);
-        let quit = MenuItem::new("Sair", true, None);
-        let _ = menu.append(&open);
-        let _ = menu.append(&auto);
-        let _ = menu.append(&PredefinedMenuItem::separator());
-        let _ = menu.append(&quit);
-        let (open_id, auto_id, quit_id) = (open.id().clone(), auto.id().clone(), quit.id().clone());
-        {
-            let (etx, c) = (etx.clone(), ctx.clone());
-            MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| {
-                let ev = if e.id == open_id {
-                    UiEvent::ShowPanel
-                } else if e.id == auto_id {
-                    UiEvent::Autostart
-                } else if e.id == quit_id {
-                    UiEvent::Quit
-                } else {
-                    return;
-                };
-                let _ = etx.send(ev);
-                c.request_repaint();
-            })));
-        }
-        {
-            let (etx, c) = (etx.clone(), ctx.clone());
-            TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
-                if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
-                    let _ = etx.send(UiEvent::TogglePanel);
+        // bandeja (não existe na prévia de layout)
+        let (tray, auto) = if std::env::var("HAYLOU_DEMO").is_ok() {
+            (None, None)
+        } else {
+            let menu = Menu::new();
+            let open = MenuItem::new("Abrir painel", true, None);
+            let auto = CheckMenuItem::new("Iniciar com o Windows", true, sys::autostart_enabled(), None);
+            let quit = MenuItem::new("Sair", true, None);
+            let _ = menu.append(&open);
+            let _ = menu.append(&auto);
+            let _ = menu.append(&PredefinedMenuItem::separator());
+            let _ = menu.append(&quit);
+            let (open_id, auto_id, quit_id) = (open.id().clone(), auto.id().clone(), quit.id().clone());
+            {
+                let (etx, c) = (etx.clone(), ctx.clone());
+                MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| {
+                    let ev = if e.id == open_id {
+                        UiEvent::ShowPanel
+                    } else if e.id == auto_id {
+                        UiEvent::Autostart
+                    } else if e.id == quit_id {
+                        UiEvent::Quit
+                    } else {
+                        return;
+                    };
+                    let _ = etx.send(ev);
                     c.request_repaint();
-                }
-            }));
-        }
-        let tray = TrayIconBuilder::new()
-            .with_icon(tray_icon_rgba(0))
-            .with_tooltip("Haylou N55 · procurando o fone…")
-            .with_menu(Box::new(menu))
-            .with_menu_on_left_click(false)
-            .build()
-            .ok();
+                })));
+            }
+            {
+                let (etx, c) = (etx.clone(), ctx.clone());
+                TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
+                    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+                        let _ = etx.send(UiEvent::TogglePanel);
+                        c.request_repaint();
+                    }
+                }));
+            }
+            let tray = TrayIconBuilder::new()
+                .with_icon(tray_icon_rgba(0))
+                .with_tooltip("Haylou N55 · procurando o fone…")
+                .with_menu(Box::new(menu))
+                .with_menu_on_left_click(false)
+                .build()
+                .ok();
+            (tray, Some(auto))
+        };
 
         App {
             tx,
@@ -328,7 +327,12 @@ impl App {
             tray,
             tray_tip: String::new(),
             tray_level: 0,
-            autostart_item: Some(auto),
+            autostart_item: auto,
+            logo: Some(ctx.load_texture(
+                "logo",
+                egui::ColorImage::from_rgba_unmultiplied([32, 32], include_bytes!("../assets/tray32.rgba")),
+                egui::TextureOptions::LINEAR,
+            )),
         }
     }
 
@@ -390,6 +394,12 @@ impl eframe::App for App {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Ok(m) = std::env::var("HAYLOU_DEMO") {
+            // prévia de layout sem fone: HAYLOU_DEMO=popup|panel
+            self.mode = if m == "popup" { Mode::Popup } else { Mode::Panel };
+            self.apply_mode(ctx);
+            return;
+        }
         while let Ok(ev) = self.events.try_recv() {
             match ev {
                 UiEvent::TogglePanel => {
@@ -447,13 +457,13 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let dev = self.shared.lock().unwrap().device.clone();
-        let st = dev.as_ref().map(|d| d.state()).unwrap_or_default();
+        let st = demo_state().unwrap_or_else(|| dev.as_ref().map(|d| d.state()).unwrap_or_default());
         let err = self.shared.lock().unwrap().last_error.clone();
         let frame = egui::Frame::new()
             .fill(BG)
-            .stroke(Stroke::new(1.0, LINE))
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(16);
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin { left: 14, right: 6, top: 4, bottom: 12 });
         frame.show(ui, |ui| {
             ui.set_min_size(ui.available_size());
             match self.mode {
@@ -464,116 +474,258 @@ impl eframe::App for App {
     }
 }
 
+fn demo_state() -> Option<device::State> {
+    std::env::var("HAYLOU_DEMO").ok()?;
+    let mut st = device::State { connected: true, ..Default::default() };
+    st.fastpair = Some(p::Battery { single: None, left: Some(80), right: Some(76), case: Some(30) });
+    st.values.insert(p::ORD_ANC, 2);
+    st.values.insert(p::ORD_GAME, 1);
+    st.values.insert(p::ORD_EQ, 0);
+    Some(st)
+}
+
+// ───────── visual (Segoe UI + ícones do Windows, como a Game Bar) ─────────
+fn load_font(names: &[&str]) -> Option<Vec<u8>> {
+    let dir = std::env::var_os("WINDIR").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Windows".into()).join("Fonts");
+    names.iter().find_map(|n| std::fs::read(dir.join(n)).ok())
+}
+
 fn style(ctx: &egui::Context) {
-    ctx.set_visuals(egui::Visuals::dark());
+    use egui::{FontData, FontDefinitions, FontFamily};
+    let mut fonts = FontDefinitions::default();
+    let mut add = |key: &str, files: &[&str], family: FontFamily, first: bool| {
+        if let Some(bytes) = load_font(files) {
+            fonts.font_data.insert(key.into(), Arc::new(FontData::from_owned(bytes)));
+            let list = fonts.families.entry(family).or_default();
+            if first { list.insert(0, key.into()) } else { list.push(key.into()) }
+        }
+    };
+    add("segoe", &["segoeui.ttf", "SegUIVar.ttf"], FontFamily::Proportional, true);
+    add("icons", &["SegoeIcons.ttf", "segmdl2.ttf"], FontFamily::Proportional, false);
+    add("segoe-sb", &["seguisb.ttf", "segoeui.ttf"], FontFamily::Name("sb".into()), true);
+    add("icons", &["SegoeIcons.ttf", "segmdl2.ttf"], FontFamily::Name("icons".into()), true);
+    // as famílias nomeadas precisam existir mesmo sem as fontes (Linux/teste)
+    for fam in ["sb", "icons"] {
+        let def = fonts.families[&FontFamily::Proportional].clone();
+        let list = fonts.families.entry(FontFamily::Name(fam.into())).or_default();
+        for f in def {
+            if !list.contains(&f) {
+                list.push(f);
+            }
+        }
+    }
+    ctx.set_fonts(fonts);
+
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = BG;
+    v.window_fill = Color32::from_rgb(0x2B, 0x2B, 0x2B);
+    v.window_stroke = Stroke::new(1.0, CARD_LINE);
+    v.window_corner_radius = CornerRadius::same(6);
+    v.menu_corner_radius = CornerRadius::same(6);
+    v.override_text_color = Some(TEXT);
+    v.selection.bg_fill = ACCENT;
+    v.selection.stroke = Stroke::new(1.0, ON_ACCENT);
+    let w = &mut v.widgets;
+    for (st, fill) in [(&mut w.inactive, CARD), (&mut w.hovered, CARD_HOVER), (&mut w.active, CARD_HOVER), (&mut w.open, CARD_HOVER)] {
+        st.bg_fill = fill;
+        st.weak_bg_fill = fill;
+        st.bg_stroke = Stroke::new(1.0, CARD_LINE);
+        st.corner_radius = CornerRadius::same(4);
+        st.fg_stroke = Stroke::new(1.0, TEXT);
+        st.expansion = 0.0;
+    }
+    w.noninteractive.bg_stroke = Stroke::new(1.0, SEP);
+    w.noninteractive.fg_stroke = Stroke::new(1.0, DIM);
+    ctx.set_visuals(v);
     ctx.global_style_mut(|s| {
-        s.spacing.item_spacing = Vec2::new(8.0, 10.0);
+        s.spacing.item_spacing = Vec2::new(8.0, 8.0);
         s.spacing.button_padding = Vec2::new(10.0, 6.0);
+        s.spacing.interact_size.y = 32.0;
     });
 }
 
-fn battery_block(ui: &mut egui::Ui, label: &str, v: Option<u8>, big: f32) {
+fn sb(text: impl Into<String>, size: f32) -> RichText {
+    RichText::new(text).size(size).family(egui::FontFamily::Name("sb".into()))
+}
+
+/// Botão de ícone da barra de título (pin, fechar), com fundo só no hover.
+fn title_button(ui: &mut egui::Ui, glyph: &str, size: f32, color: Color32, tip: &str) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(32.0, 30.0), egui::Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 4.0, CARD_HOVER);
+    }
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        glyph,
+        egui::FontId::new(size, egui::FontFamily::Name("icons".into())),
+        color,
+    );
+    resp.on_hover_text(tip).clicked()
+}
+
+fn separator(ui: &mut egui::Ui) {
+    ui.add_space(2.0);
+    let w = ui.available_width() - 8.0;
+    let (r, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), egui::Sense::hover());
+    ui.painter().rect_filled(r, 0.0, SEP);
+    ui.add_space(2.0);
+}
+
+fn section(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(4.0);
+    ui.label(sb(title, 14.0));
+}
+
+fn battery_block(ui: &mut egui::Ui, label: &str, v: Option<u8>, big: f32, w: f32) {
     ui.vertical(|ui| {
+        ui.set_width(w);
+        ui.spacing_mut().item_spacing.y = 2.0;
         ui.label(RichText::new(label).color(DIM).size(12.0));
         let txt = v.map(|x| format!("{x}%")).unwrap_or("—".into());
-        ui.label(RichText::new(txt).size(big).strong().color(if v.is_some() { Color32::WHITE } else { DIM }));
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(86.0, 4.0), egui::Sense::hover());
-        ui.painter().rect_filled(rect, 2.0, LINE);
+        ui.label(sb(txt, big).color(if v.is_some() { TEXT } else { DIM }));
+        ui.add_space(4.0);
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(w - 12.0, 3.0), egui::Sense::hover());
+        ui.painter().rect_filled(rect, 1.5, TRACK);
         if let Some(x) = v {
             let mut r = rect;
             r.set_width(rect.width() * x as f32 / 100.0);
-            ui.painter().rect_filled(r, 2.0, pct_color(v));
+            ui.painter().rect_filled(r, 1.5, pct_color(v));
         }
     });
 }
 
-fn pill(ui: &mut egui::Ui, text: &str, on: bool, w: f32, h: f32) -> bool {
-    let b = egui::Button::new(RichText::new(text).size(12.5).strong().color(if on { ON_ACCENT } else { Color32::WHITE }))
-        .fill(if on { ACCENT } else { Color32::from_rgb(0x30, 0x32, 0x37) })
-        .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(6))
-        .min_size(Vec2::new(w, h));
-    ui.add(b).clicked()
+fn battery_row(ui: &mut egui::Ui, b: &p::Battery, big: f32) {
+    let full = ui.available_width() - 8.0;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        if b.left.is_some() || b.right.is_some() || b.case.is_some() {
+            let w = full / 3.0;
+            battery_block(ui, "Esquerdo", b.left, big, w);
+            battery_block(ui, "Direito", b.right, big, w);
+            battery_block(ui, "Estojo", b.case, big, w);
+        } else {
+            // só o nível geral (o canal Fast Pair ainda não respondeu)
+            battery_block(ui, "Fones", b.single, big, full / 3.0);
+        }
+    });
+}
+
+/// Botão-ladrilho (como os botões do widget Capturar). Ligado = cor de destaque.
+fn tile(ui: &mut egui::Ui, text: &str, on: bool, w: f32, h: f32) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::click());
+    let (fill, stroke, fg) = if on {
+        (ACCENT, Stroke::NONE, ON_ACCENT)
+    } else if resp.hovered() {
+        (CARD_HOVER, Stroke::new(1.0, CARD_LINE), TEXT)
+    } else {
+        (CARD, Stroke::new(1.0, CARD_LINE), TEXT)
+    };
+    ui.painter().rect(rect, 4.0, fill, stroke, egui::StrokeKind::Inside);
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(13.0), fg);
+    resp.clicked()
+}
+
+/// Linha clicável com seta, como "Gerenciar todos os dispositivos  >".
+fn row_link(ui: &mut egui::Ui, text: &str) -> bool {
+    let w = ui.available_width() - 8.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 40.0), egui::Sense::click());
+    ui.painter().rect_filled(rect, 4.0, if resp.hovered() { CARD_HOVER } else { CARD });
+    ui.painter().text(rect.left_center() + Vec2::new(12.0, 0.0), egui::Align2::LEFT_CENTER, text, egui::FontId::proportional(14.0), TEXT);
+    ui.painter().text(
+        rect.right_center() - Vec2::new(14.0, 0.0),
+        egui::Align2::RIGHT_CENTER,
+        IC_CHEVRON,
+        egui::FontId::new(12.0, egui::FontFamily::Name("icons".into())),
+        TEXT,
+    );
+    resp.clicked()
+}
+
+/// Interruptor no estilo do Windows 11.
+fn toggle(ui: &mut egui::Ui, on: bool) -> bool {
+    let size = Vec2::new(40.0, 20.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let t = ui.ctx().animate_bool_responsive(resp.id, on);
+    let r = rect.height() / 2.0;
+    if on {
+        ui.painter().rect_filled(rect, r, ACCENT);
+    } else {
+        ui.painter().rect(rect, r, Color32::TRANSPARENT, Stroke::new(1.0, DIM), egui::StrokeKind::Inside);
+    }
+    let x = egui::lerp((rect.left() + r)..=(rect.right() - r), t);
+    let knob = if resp.hovered() { 7.0 } else { 6.0 };
+    ui.painter().circle_filled(egui::pos2(x, rect.center().y), knob, if on { ON_ACCENT } else { DIM });
+    resp.clicked()
 }
 
 impl App {
-    fn popup_ui(&mut self, ui: &mut egui::Ui, st: &device::State) {
-        let b = st.battery();
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Haylou Flowbuds N55").size(15.0).strong());
+    /// Barra de título: logo + nome, e à direita pin/fechar. Arrastável.
+    fn title_bar(&mut self, ui: &mut egui::Ui, title: &str, show_pin: bool) {
+        let head = ui.horizontal(|ui| {
+            ui.set_height(34.0);
+            if let Some(t) = &self.logo {
+                ui.add(egui::Image::new(t).fit_to_exact_size(Vec2::splat(16.0)));
+            }
+            ui.label(RichText::new(title).size(14.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(egui::Button::new(RichText::new("✕").color(DIM)).frame(false)).clicked() {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                if title_button(ui, IC_CLOSE, 10.0, TEXT, "Fechar") {
                     self.mode = Mode::Hidden;
+                }
+                if show_pin {
+                    let (g, tip) = if self.pinned { (IC_PINNED, "Desafixar") } else { (IC_PIN, "Fixar na tela") };
+                    if title_button(ui, g, 14.0, TEXT, tip) {
+                        self.pinned = !self.pinned;
+                    }
                 }
             });
         });
+        let drag = ui.interact(head.response.rect, ui.scope_id().with("drag"), egui::Sense::drag());
+        if drag.drag_started() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+    }
+
+    fn popup_ui(&mut self, ui: &mut egui::Ui, st: &device::State) {
+        self.title_bar(ui, "Haylou Flowbuds N55", false);
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            let (l, r) = if b.left.is_some() || b.right.is_some() { (b.left, b.right) } else { (b.single, None) };
-            battery_block(ui, "Esquerdo", l, 26.0);
-            ui.add_space(14.0);
-            battery_block(ui, "Direito", r, 26.0);
-            ui.add_space(14.0);
-            battery_block(ui, "Estojo", b.case, 26.0);
-        });
+        battery_row(ui, &st.battery(), 28.0);
         ui.add_space(6.0);
-        let anc = st.anc().map(|a| a.name()).unwrap_or("?");
-        let eq = st.values.get(&p::ORD_EQ).map(|v| p::eq_name(*v)).unwrap_or("?");
-        ui.label(RichText::new(format!("Conectado · {anc} · EQ {eq}")).color(DIM).size(12.0));
-        if pill(ui, "Abrir painel", false, ui.available_width(), 34.0) {
+        let anc = st.anc().map(|a| a.name()).unwrap_or("—");
+        let eq = st.values.get(&p::ORD_EQ).map(|v| p::eq_name(*v)).unwrap_or("—");
+        ui.label(RichText::new(format!("Conectado  ·  Ruído: {anc}  ·  EQ: {eq}")).color(DIM).size(12.0));
+        ui.add_space(4.0);
+        if row_link(ui, "Abrir painel") {
             self.mode = Mode::Panel;
         }
     }
 
     fn panel_ui(&mut self, ui: &mut egui::Ui, st: &device::State, err: Option<String>) {
-        // cabeçalho arrastável
-        let head = ui.horizontal(|ui| {
-            ui.label(RichText::new("Haylou N55").size(15.0).strong());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let pin_txt = if self.pinned { "Fixado" } else { "Fixar" };
-                if ui
-                    .add(egui::Button::new(RichText::new(pin_txt).size(12.0).color(if self.pinned { ACCENT } else { DIM })).frame(false))
-                    .on_hover_text("Deixa o painel na tela mesmo clicando fora")
-                    .clicked()
-                {
-                    self.pinned = !self.pinned;
-                    let lvl = if self.pinned { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::AlwaysOnTop };
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::WindowLevel(lvl));
-                }
-            });
-        });
-        let drag = ui.interact(head.response.rect, egui::Id::new("drag"), egui::Sense::drag());
-        if drag.drag_started() {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
-        }
+        self.title_bar(ui, "Haylou N55", true);
 
         if !st.connected {
-            ui.add_space(20.0);
-            ui.label(RichText::new("Procurando o fone…").size(16.0));
-            ui.label(RichText::new("Tire os fones do estojo. O painel atualiza sozinho quando conectar.").color(DIM));
+            ui.add_space(24.0);
+            ui.label(sb("Procurando o fone…", 16.0));
+            ui.label(RichText::new("Tire os fones do estojo. O painel atualiza sozinho quando conectar.").color(DIM).size(12.0));
             if let Some(e) = err {
+                ui.add_space(8.0);
                 ui.label(RichText::new(e).color(DIM).size(11.0));
             }
             return;
         }
 
-        let b = st.battery();
-        ui.horizontal(|ui| {
-            let (l, r) = if b.left.is_some() || b.right.is_some() { (b.left, b.right) } else { (b.single, None) };
-            battery_block(ui, "Esquerdo", l, 20.0);
-            ui.add_space(8.0);
-            battery_block(ui, "Direito", r, 20.0);
-            ui.add_space(8.0);
-            battery_block(ui, "Estojo", b.case, 20.0);
-        });
-        ui.separator();
+        ui.add_space(4.0);
+        battery_row(ui, &st.battery(), 22.0);
+        ui.add_space(6.0);
+        separator(ui);
 
-        ui.label(RichText::new("Controle de ruído").color(DIM).size(12.0));
+        section(ui, "Controle de ruído");
         let cur = st.anc();
-        let w = (ui.available_width() - 8.0) / 2.0;
-        egui::Grid::new("anc").num_columns(2).spacing([8.0, 8.0]).show(ui, |ui| {
+        let w = (ui.available_width() - 8.0 - 6.0) / 2.0;
+        egui::Grid::new("anc").num_columns(2).spacing([6.0, 6.0]).show(ui, |ui| {
             for (i, a) in Anc::ALL.iter().enumerate() {
-                if pill(ui, a.name(), cur == Some(*a), w, 38.0) {
+                if tile(ui, a.name(), cur == Some(*a), w, 40.0) {
                     self.set(p::ATTR_ANC, *a as u8, p::ORD_ANC);
                 }
                 if i % 2 == 1 {
@@ -581,33 +733,52 @@ impl App {
                 }
             }
         });
+        ui.add_space(6.0);
+        separator(ui);
 
         let game = st.values.get(&p::ORD_GAME) == Some(&1);
         ui.horizontal(|ui| {
-            ui.label("Game Mode");
-            ui.label(RichText::new(if game { "baixa latência" } else { "" }).color(DIM).size(11.0));
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.label(sb("Modo jogo", 14.0));
+                ui.label(RichText::new("Menos atraso no áudio").color(DIM).size(12.0));
+            });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if pill(ui, if game { "Ligado" } else { "Desligado" }, game, 96.0, 30.0) {
+                ui.add_space(10.0);
+                ui.label(RichText::new(if game { "Ligado" } else { "Desligado" }).size(13.0));
+                if toggle(ui, game) {
                     self.set(p::ATTR_GAME, (!game) as u8, p::ORD_GAME);
                 }
             });
         });
+        ui.add_space(4.0);
+        separator(ui);
 
-        ui.label(RichText::new("Equalizador").color(DIM).size(12.0));
+        section(ui, "Equalizador");
         let cur_eq = st.values.get(&p::ORD_EQ).copied();
-        ui.horizontal_wrapped(|ui| {
-            for (name, wv, r) in p::EQ_PRESETS {
-                if pill(ui, name, cur_eq == Some(r), 0.0, 28.0) {
-                    self.set(p::ATTR_EQ, wv, p::ORD_EQ);
+        let label = cur_eq.map(|v| p::eq_name(v)).unwrap_or("—");
+        let mut pick: Option<u8> = None;
+        egui::ComboBox::from_id_salt("eq")
+            .width(ui.available_width() - 8.0)
+            .height(260.0)
+            .selected_text(RichText::new(label).size(14.0))
+            .show_ui(ui, |ui| {
+                for (name, wv, r) in p::EQ_PRESETS {
+                    if ui.selectable_label(cur_eq == Some(r), RichText::new(name).size(14.0)).clicked() {
+                        pick = Some(wv);
+                    }
                 }
-            }
-        });
-        if cur_eq == Some(p::EQ_CUSTOM_READ) {
-            ui.label(RichText::new("Personalizado (definido no app do celular)").color(DIM).size(11.0));
+            });
+        if let Some(wv) = pick {
+            self.set(p::ATTR_EQ, wv, p::ORD_EQ);
         }
+        if cur_eq == Some(p::EQ_CUSTOM_READ) {
+            ui.label(RichText::new("O personalizado é ajustado no app do celular").color(DIM).size(11.0));
+        }
+
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-            let hk = if self.hotkey_label.is_empty() { "ícone na bandeja".to_string() } else { self.hotkey_label.clone() };
-            ui.label(RichText::new(format!("{hk} abre e fecha · Esc fecha")).color(DIM).size(11.0));
+            let hk = if self.hotkey_label.is_empty() { "Ícone da bandeja".to_string() } else { self.hotkey_label.clone() };
+            ui.label(RichText::new(format!("{hk} abre e fecha  ·  Esc fecha")).color(DIM).size(11.0));
         });
     }
 }
@@ -616,6 +787,7 @@ pub fn run(start_hidden: bool) -> eframe::Result {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Haylou N55")
+            .with_icon(egui::IconData { rgba: include_bytes!("../assets/logo64.rgba").to_vec(), width: 64, height: 64 })
             .with_inner_size(PANEL)
             .with_decorations(false)
             .with_transparent(true)
