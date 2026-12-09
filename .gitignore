@@ -1,1 +1,7 @@
 target/
+widget/**/bin/
+widget/**/obj/
+widget/**/AppPackages/
+widget/.vs/
+*.user
+__pycache__/

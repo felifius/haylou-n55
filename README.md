@@ -1,9 +1,26 @@
-# Haylou N55 — controle pelo PC (Rust)
+# Haylou N55 — controle pelo PC
 
-Reescrita em Rust do protótipo em Python. Dois executáveis, sem instalar nada:
+Controle do fone **Haylou N55 (Flowbuds)** no Windows. Baseado em [revolutedigital/haylou-s30-pro-windows](https://github.com/revolutedigital/haylou-s30-pro-windows).
 
-- `haylou-n55.exe` — a janela (bateria, ANC/Adaptativo/Transparência/Desligado, Game Mode, EQ)
-- `n55.exe` — linha de comando (`n55 status`, `n55 anc adaptativo`, `n55 eq grave`, `n55 watch`)
+**Baixar:** aba *Actions* → último *build* → artefato `haylou-n55-windows` (ou a página *Releases*). Extraia e rode `instalar.bat`.
+
+O que vem:
+
+- `haylou-n55.exe` — fica na bandeja (canto direito da barra de tarefas), mostra um popup quando o fone conecta, inicia com o Windows. Clique no ícone ou `Ctrl+Alt+G` abre o painel.
+- **Widget da Xbox Game Bar** (`Win+G` → Widgets → Haylou N55): bateria, ruído, modo jogo e EQ. Fala com o fone através do `haylou-n55.exe` (named pipe `\\.\pipe\HaylouN55`, plano B TCP `127.0.0.1:47555`).
+- `n55.exe` — linha de comando (`n55 status`, `n55 anc adaptativo`, `n55 eq grave`, `n55 watch`).
+
+## Estrutura
+
+- `src/` — app em Rust (bandeja, popup, painel, CLI, protocolo, RFCOMM).
+- `widget/` — widget da Game Bar (C# UWP, `Microsoft.Gaming.XboxGameBar`).
+- `install/` — instalador (`instalar.bat`).
+- `python/` — protótipo original em Python usado para descobrir o protocolo.
+- `.github/workflows/build.yml` — compila tudo num Windows do GitHub e gera o zip.
+
+## Ponte local (widget ↔ app)
+
+Uma linha de texto ida, uma linha de JSON volta: `state`, `anc 0|1|2|4`, `game 0|1`, `eq padrão|pop|grave|rock|suave|clássico`.
 
 ## Protocolo (confirmado no N55 em 09/12/2026)
 - Bluetooth clássico, RFCOMM **canal 11**: protocolo HOP da Haylou (o mesmo do S30 Pro).

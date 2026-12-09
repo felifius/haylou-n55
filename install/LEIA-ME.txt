@@ -1,0 +1,12 @@
+Haylou N55 para Windows
+
+1. Extraia este zip numa pasta.
+2. Dê dois cliques em instalar.bat (ele pede permissão de administrador uma vez).
+3. Pronto:
+   - ícone do fone no canto direito da barra de tarefas (clique para abrir o painel, Ctrl+Alt+G também abre);
+   - popup no canto quando o fone conecta;
+   - inicia sozinho com o Windows (dá para desligar no menu do ícone);
+   - Win+G > Widgets > "Haylou N55" mostra o widget dentro da Game Bar. Use o alfinete para fixar.
+
+O widget conversa com o fone através do haylou-n55.exe, então o app da bandeja precisa estar aberto.
+Linha de comando: n55.exe status | anc anc|adaptativo|transparencia|off | game on|off | eq pop

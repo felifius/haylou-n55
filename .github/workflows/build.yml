@@ -1,0 +1,118 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  app:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Compilar haylou-n55.exe e n55.exe
+        run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app
+          path: |
+            target/release/haylou-n55.exe
+            target/release/n55.exe
+
+  widget:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Garantir ferramentas UWP no Visual Studio
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -property installationPath
+          Write-Host "Visual Studio: $vs"
+          $targets = Get-ChildItem "$vs\MSBuild\Microsoft\WindowsXaml" -Recurse -Filter Microsoft.Windows.UI.Xaml.CSharp.targets -ErrorAction SilentlyContinue
+          if (-not $targets) {
+            Write-Host "Instalando a carga de trabalho UWP..."
+            $installer = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vs_installer.exe"
+            $p = Start-Process $installer -ArgumentList @("modify", "--installPath", "`"$vs`"",
+              "--add", "Microsoft.VisualStudio.Workload.Universal",
+              "--add", "Microsoft.VisualStudio.ComponentGroup.UWP.NetCoreAndStandard",
+              "--add", "Microsoft.VisualStudio.Component.Windows11SDK.22621",
+              "--includeRecommended", "--quiet", "--norestart", "--nocache") -Wait -PassThru
+            Write-Host "vs_installer saiu com $($p.ExitCode)"
+          }
+          Get-ChildItem "$vs\MSBuild\Microsoft\WindowsXaml" -Recurse -Filter *.CSharp.targets | ForEach-Object { $_.FullName }
+          $sdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\Platforms\UAP" -Directory |
+                 Where-Object { $_.Name -match '^10\.0\.(\d+)\.0$' -and [int]$Matches[1] -ge 19041 } |
+                 Sort-Object { [version]$_.Name } | Select-Object -Last 1
+          Write-Host "Windows SDK: $($sdk.Name)"
+          "TPV=$($sdk.Name)" | Out-File -Append $env:GITHUB_ENV
+          "MSBUILD=$vs\MSBuild\Current\Bin\MSBuild.exe" | Out-File -Append $env:GITHUB_ENV
+
+      - name: Certificado de teste (assina o pacote)
+        shell: pwsh
+        run: |
+          $cert = New-SelfSignedCertificate -Type Custom -Subject "CN=HaylouN55Dev" -KeyUsage DigitalSignature `
+            -FriendlyName "Haylou N55 widget" -CertStoreLocation "Cert:\CurrentUser\My" `
+            -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}") -NotAfter (Get-Date).AddYears(5)
+          New-Item -ItemType Directory -Force out | Out-Null
+          Export-Certificate -Cert $cert -FilePath out\HaylouN55Dev.cer | Out-Null
+          "THUMB=$($cert.Thumbprint)" | Out-File -Append $env:GITHUB_ENV
+
+      - name: Compilar e empacotar o widget
+        shell: pwsh
+        run: |
+          & $env:MSBUILD widget\HaylouN55Widget.sln /restore /m /v:minimal `
+            /p:Configuration=Release /p:Platform=x64 /p:TargetPlatformVersion=$env:TPV `
+            /p:AppxPackageSigningEnabled=true /p:PackageCertificateThumbprint=$env:THUMB `
+            /p:AppxBundle=Never /p:UapAppxPackageBuildMode=SideloadOnly
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem widget\HaylouN55Widget\AppPackages -Recurse | ForEach-Object { $_.FullName }
+
+      - name: Juntar arquivos do widget
+        shell: pwsh
+        run: |
+          $pkg = Get-ChildItem widget\HaylouN55Widget\AppPackages -Recurse -Include *.msix, *.appx |
+                 Where-Object { $_.FullName -notmatch '\\Dependencies\\' } | Select-Object -First 1
+          New-Item -ItemType Directory -Force out\widget\deps | Out-Null
+          Copy-Item $pkg.FullName out\widget\
+          $deps = Join-Path $pkg.DirectoryName "Dependencies\x64"
+          if (Test-Path $deps) { Copy-Item "$deps\*" out\widget\deps\ }
+          Move-Item out\HaylouN55Dev.cer out\widget\
+          Get-ChildItem out -Recurse | ForEach-Object { $_.FullName }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: widget
+          path: out/widget
+
+  pacote:
+    needs: [app, widget]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: app, path: dist }
+      - uses: actions/download-artifact@v4
+        with: { name: widget, path: dist/widget }
+      - name: Montar o zip
+        shell: pwsh
+        run: |
+          Copy-Item install\* dist\
+          Get-ChildItem dist -Recurse | ForEach-Object { $_.FullName }
+          Compress-Archive -Path dist\* -DestinationPath haylou-n55-windows.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: haylou-n55-windows
+          path: dist
+      - name: Release (só em tag v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: haylou-n55-windows.zip
