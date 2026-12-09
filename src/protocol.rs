@@ -144,6 +144,13 @@ pub fn build_get_battery(sn: u8) -> Vec<u8> {
     frame(TYPE_READ, OP_GET_INFO, sn, &4u32.to_be_bytes())
 }
 
+/// Info bit 10 (achado com `n55 scan` em 09/12/2026): bateria por lado.
+/// Resposta: aabbcc 00 02 0008 00 <sn> 04 0a <esq> <dir> <estojo> <?> ddeeff (ff = sem leitura)
+pub const INFO_TWS_BATTERY: u8 = 0x0A;
+pub fn build_get_tws_battery(sn: u8) -> Vec<u8> {
+    frame(TYPE_READ, OP_GET_INFO, sn, &(1u32 << INFO_TWS_BATTERY).to_be_bytes())
+}
+
 pub fn bitmask(ordinals: &[u8]) -> u32 {
     ordinals.iter().fold(0u32, |m, o| m | (1u32 << o))
 }
@@ -242,6 +249,7 @@ impl Battery {
 #[derive(Debug, Default, PartialEq)]
 pub struct Update {
     pub battery_single: Option<u8>,
+    pub tws: Option<Battery>,
     pub values: BTreeMap<u8, u8>,
     pub unsupported: Vec<u8>,
     pub is_runinfo: bool,
@@ -251,10 +259,18 @@ pub fn interpret(f: &Frame) -> Update {
     let mut u = Update::default();
     match f.opcode {
         OP_GET_INFO if f.ftype == TYPE_RESPONSE => {
-            // N55: aabbcc 00 02 0005 00 <sn> 04 02 <pct> ddeeff -> último byte = bateria
-            let last = f.raw[f.raw.len() - 4];
-            if last <= 100 {
-                u.battery_single = Some(last);
+            // corpo: <status> <sn> <len> <id> <valores..>
+            let body = &f.raw[7..f.raw.len() - 3];
+            if body.len() >= 5 {
+                match body[3] {
+                    // N55: 00 <sn> 04 02 <pct>
+                    0x02 if body[4] <= 100 => u.battery_single = Some(body[4]),
+                    INFO_TWS_BATTERY if body.len() >= 7 => {
+                        let lvl = |b: u8| if b != 0xFF && (b & 0x7F) <= 100 { Some(b & 0x7F) } else { None };
+                        u.tws = Some(Battery { single: None, left: lvl(body[4]), right: lvl(body[5]), case: lvl(body[6]) });
+                    }
+                    _ => {}
+                }
             }
         }
         OP_REPORT => {
@@ -348,6 +364,16 @@ pub fn hex(b: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tws_battery() {
+        let raw = [0xaa,0xbb,0xcc,0x00,0x02,0x00,0x08,0x00,0x0b,0x04,0x0a,0x64,0x5a,0xff,0x00,0xdd,0xee,0xff];
+        let u = interpret(&parse_frame(&raw).unwrap());
+        assert_eq!(u.tws, Some(Battery { single: None, left: Some(100), right: Some(90), case: None }));
+        assert_eq!(u.battery_single, None);
+        let raw = [0xaa,0xbb,0xcc,0x00,0x02,0x00,0x05,0x00,0x03,0x04,0x02,0x64,0xdd,0xee,0xff];
+        assert_eq!(interpret(&parse_frame(&raw).unwrap()).battery_single, Some(100));
+    }
 
     fn unhex(s: &str) -> Vec<u8> {
         (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()

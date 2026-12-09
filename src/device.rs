@@ -201,6 +201,7 @@ impl Device {
 
     pub fn refresh(&self) -> io::Result<()> {
         self.sock.send_all(&p::build_get_battery(self.next_sn()))?;
+        self.sock.send_all(&p::build_get_tws_battery(self.next_sn()))?;
         self.sock.send_all(&p::build_get_runinfo(self.next_sn()))
     }
 
@@ -261,6 +262,9 @@ fn reader(sock: Arc<Socket>, shared: Shared, on_change: Option<OnChange>) {
                     let u = p::interpret(&f);
                     if let Some(b) = u.battery_single {
                         st.hop_battery = Some(b);
+                    }
+                    if let Some(b) = u.tws {
+                        st.fastpair = Some(b); // mesma estrutura: esquerdo/direito/estojo
                     }
                     for (k, v) in u.values {
                         st.values.insert(k, v);
