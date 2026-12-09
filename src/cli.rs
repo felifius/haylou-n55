@@ -16,6 +16,7 @@ Comandos:
   eq <padrão|pop|grave|rock|suave|clássico>
   watch [segundos]           mostra mudanças feitas no celular ou nos toques
   fastpair [segundos]        diagnóstico do canal da bateria esquerdo/direito/estojo
+  scan                       diagnóstico: pergunta ao fone cada informação do protocolo HOP
   help";
 
 fn on(s: &str) -> Option<bool> {
@@ -81,6 +82,9 @@ pub fn run(args: Vec<String>) -> i32 {
             return 1;
         }
     };
+    if cmd == "scan" {
+        return hop_scan(mac);
+    }
     if cmd == "fastpair" {
         return fastpair_dump(mac, args.get(1).and_then(|s| s.parse().ok()).unwrap_or(20));
     }
@@ -214,6 +218,44 @@ fn fastpair_dump(mac: u64, secs: u64) -> i32 {
                 println!("erro: {e}");
                 break;
             }
+        }
+    }
+    s.shutdown();
+    0
+}
+
+/// Diagnóstico: no canal 11, pede cada bit de "info" (op 02) e de "run-info" (op 09) e mostra a resposta crua.
+fn hop_scan(mac: u64) -> i32 {
+    use crate::rfcomm::Socket;
+    let s = match Socket::connect(mac, p::HOP_CHANNEL) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Canal 11 não abriu: {e}\n(feche o Haylou N55 da bandeja antes)");
+            return 1;
+        }
+    };
+    let _ = s.set_read_timeout(Some(Duration::from_millis(150)));
+    let mut sn = 0u8;
+    let mut buf = [0u8; 1024];
+    for (op, nome) in [(p::OP_GET_INFO, "info"), (p::OP_GET_RUN_INFO, "run-info")] {
+        println!("== {nome} (op {op:02x}) ==");
+        for bit in 0..32u32 {
+            sn = sn % 0xFE + 1;
+            if s.send_all(&p::build_read(op, 1u32 << bit, sn)).is_err() {
+                println!("envio falhou");
+                return 1;
+            }
+            let mut got = vec![];
+            let end = std::time::Instant::now() + Duration::from_millis(450);
+            while std::time::Instant::now() < end {
+                match s.recv(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => got.extend_from_slice(&buf[..n]),
+                    Err(_) => {}
+                }
+            }
+            let txt = if got.is_empty() { "(nada)".to_string() } else { p::hex(&got) };
+            println!("bit {bit:>2}: {txt}");
         }
     }
     s.shutdown();

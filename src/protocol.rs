@@ -135,6 +135,11 @@ pub fn build_set(attr: u8, value: u8, sn: u8) -> Vec<u8> {
     frame(TYPE_WRITE, OP_SET_INFO, sn, &[0x02, attr, value])
 }
 
+/// Leitura genérica (diagnóstico): opcode + bitmask de 32 bits.
+pub fn build_read(op: u8, mask: u32, sn: u8) -> Vec<u8> {
+    frame(TYPE_READ, op, sn, &mask.to_be_bytes())
+}
+
 pub fn build_get_battery(sn: u8) -> Vec<u8> {
     frame(TYPE_READ, OP_GET_INFO, sn, &4u32.to_be_bytes())
 }
