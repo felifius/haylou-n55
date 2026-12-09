@@ -15,6 +15,7 @@ Comandos:
   game <on|off>
   eq <padrão|pop|grave|rock|suave|clássico>
   watch [segundos]           mostra mudanças feitas no celular ou nos toques
+  fastpair [segundos]        diagnóstico do canal da bateria esquerdo/direito/estojo
   help";
 
 fn on(s: &str) -> Option<bool> {
@@ -80,6 +81,9 @@ pub fn run(args: Vec<String>) -> i32 {
             return 1;
         }
     };
+    if cmd == "fastpair" {
+        return fastpair_dump(mac, args.get(1).and_then(|s| s.parse().ok()).unwrap_or(20));
+    }
     let d = match Device::connect(mac, None) {
         Ok(d) => d,
         Err(e) => {
@@ -163,4 +167,55 @@ pub fn run(args: Vec<String>) -> i32 {
             1
         }
     }
+}
+
+/// Diagnóstico: abre só o canal Fast Pair (10), manda o "olá" do Android e mostra tudo que chega.
+fn fastpair_dump(mac: u64, secs: u64) -> i32 {
+    use crate::rfcomm::Socket;
+    let s = match Socket::connect(mac, p::FASTPAIR_CHANNEL) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Canal 10 não abriu: {e}\n(feche o Haylou N55 da bandeja antes: clique direito no ícone > Sair)");
+            return 1;
+        }
+    };
+    println!("Canal 10 aberto. Ouvindo {secs} s. Tire e coloque um fone no estojo durante o teste.");
+    let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+    let t0 = std::time::Instant::now();
+    let mut sent = false;
+    let mut buf = [0u8; 512];
+    while t0.elapsed() < Duration::from_secs(secs) {
+        if !sent && t0.elapsed() > Duration::from_secs(3) {
+            println!("[{:>5.1}s] enviando olá do Android", t0.elapsed().as_secs_f32());
+            for m in p::FASTPAIR_HELLO {
+                let _ = s.send_all(m);
+            }
+            sent = true;
+        }
+        match s.recv(&mut buf) {
+            Ok(0) => {
+                println!("canal fechado pelo fone");
+                break;
+            }
+            Ok(n) => {
+                println!("[{:>5.1}s] {}", t0.elapsed().as_secs_f32(), p::hex(&buf[..n]));
+                for (g, c, v) in p::parse_fastpair(&buf[..n]) {
+                    let what = match (g, c) {
+                        (0x03, 0x03) => format!("bateria {:?}", p::fastpair_battery(&v)),
+                        (0x03, 0x09) => format!("firmware {}", String::from_utf8_lossy(&v)),
+                        (0x03, 0x01) => format!("modelo {}", p::hex(&v)),
+                        _ => format!("grupo {g:02x} código {c:02x} dados {}", p::hex(&v)),
+                    };
+                    println!("         {what}");
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(e) => {
+                println!("erro: {e}");
+                break;
+            }
+        }
+    }
+    s.shutdown();
+    0
 }

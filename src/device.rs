@@ -82,6 +82,15 @@ fn fastpair_loop(mac: u64, shared: Shared, on_change: Option<OnChange>, stop: Ar
         };
         log("fastpair: canal 10 aberto");
         let _ = sock.set_read_timeout(Some(Duration::from_millis(1000)));
+        let hello = |s: &Socket| {
+            for m in p::FASTPAIR_HELLO {
+                if let Err(e) = s.send_all(m) {
+                    log(&format!("fastpair: envio falhou: {e}"));
+                }
+            }
+        };
+        hello(&sock);
+        let mut last_hello = Instant::now();
         *slot.lock().unwrap() = Some(sock.clone());
         let mut data: Vec<u8> = vec![];
         let mut buf = [0u8; 512];
@@ -112,7 +121,15 @@ fn fastpair_loop(mac: u64, shared: Shared, on_change: Option<OnChange>, stop: Ar
                         if let Some(f) = &on_change { f(); }
                     }
                 }
-                Err(e) if e.kind() == io::ErrorKind::TimedOut || e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) if e.kind() == io::ErrorKind::TimedOut || e.kind() == io::ErrorKind::WouldBlock => {
+                    // sem bateria ainda: pede de novo de vez em quando
+                    let none = shared.0.lock().unwrap().fastpair.is_none();
+                    if last_hello.elapsed() > Duration::from_secs(if none { 20 } else { 120 }) {
+                        hello(&sock);
+                        last_hello = Instant::now();
+                    }
+                    continue;
+                }
                 Err(e) => { log(&format!("fastpair: leitura caiu: {e}")); break; }
             }
         }

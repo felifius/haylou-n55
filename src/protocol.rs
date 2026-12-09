@@ -283,6 +283,14 @@ pub fn interpret(f: &Frame) -> Update {
 }
 
 // ───────── Fast Pair (canal 10) ─────────
+/// O que um celular Android manda ao abrir o Message Stream: tipo de plataforma
+/// (Android, SDK 31), pedido de componentes ativos e pedido de capacidades.
+/// Alguns fones só mandam bateria/modelo depois disso.
+pub const FASTPAIR_HELLO: [&[u8]; 3] = [
+    &[0x05, 0x01, 0x00, 0x02, 0x01, 0x1F],
+    &[0x03, 0x05, 0x00, 0x00],
+    &[0x08, 0x01, 0x00, 0x00],
+];
 pub fn parse_fastpair(data: &[u8]) -> Vec<(u8, u8, Vec<u8>)> {
     let mut out = vec![];
     let mut i = 0;
