@@ -1,0 +1,403 @@
+//! Protocolo HOP da Haylou (app "Haylou Sound"), confirmado no N55 em 09/12/2026.
+//!
+//! Transporte: Bluetooth clássico, RFCOMM canal 11. Canal 10 = Fast Pair Message Stream.
+//!
+//! comando:  aa bb cc | 80 | 08 | len16 | sn | 02 <attr> <valor> | dd ee ff
+//! leitura:  aa bb cc | c0 | op | len16 | sn | params            | dd ee ff
+//! resposta: aa bb cc | 00 | op | len16 | status | sn | TLVs      | dd ee ff
+//! TLV = <len> <id> <valor..> (len conta id + valor)
+
+use std::collections::BTreeMap;
+
+pub const HEADER: [u8; 3] = [0xAA, 0xBB, 0xCC];
+pub const FOOTER: [u8; 3] = [0xDD, 0xEE, 0xFF];
+pub const TYPE_WRITE: u8 = 0x80;
+pub const TYPE_READ: u8 = 0xC0;
+pub const TYPE_RESPONSE: u8 = 0x00;
+pub const OP_GET_INFO: u8 = 0x02;
+pub const OP_SET_INFO: u8 = 0x08;
+pub const OP_GET_RUN_INFO: u8 = 0x09;
+pub const OP_REPORT: u8 = 0x0E;
+
+pub const HOP_CHANNEL: u8 = 11;
+pub const FASTPAIR_CHANNEL: u8 = 10;
+
+// attrIds de escrita
+pub const ATTR_EQ: u8 = 0x02;
+pub const ATTR_ANC: u8 = 0x04;
+pub const ATTR_GAME: u8 = 0x05;
+#[allow(dead_code)]
+pub const ATTR_AUTOPLAY: u8 = 0x06;
+#[allow(dead_code)]
+pub const ATTR_WIND: u8 = 0x0C;
+#[allow(dead_code)]
+pub const ATTR_WEAR: u8 = 0x0D;
+
+// ordinais no run-info (ordinal == bit da bitmask)
+pub const ORD_ANC: u8 = 0x09;
+pub const ORD_AUTOPLAY: u8 = 0x0A;
+pub const ORD_GAME: u8 = 0x0B;
+pub const ORD_EQ: u8 = 0x0C;
+pub const ORD_LEAK: u8 = 0x0F;
+pub const ORD_SPATIAL: u8 = 0x12;
+pub const ORD_SCENE: u8 = 0x13;
+pub const ORD_WIND: u8 = 0x14;
+pub const ORD_WEAR: u8 = 0x15;
+pub const KNOWN_ORDINALS: [u8; 9] = [
+    ORD_ANC, ORD_AUTOPLAY, ORD_GAME, ORD_EQ, ORD_LEAK, ORD_SPATIAL, ORD_SCENE, ORD_WIND, ORD_WEAR,
+];
+pub const UNSUPPORTED: u8 = 0xFF;
+
+/// Modos de ruído do N55 (mapeados com o app oficial).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Anc {
+    Off = 0,
+    On = 1,
+    Transparency = 2,
+    Adaptive = 4,
+}
+
+impl Anc {
+    pub const ALL: [Anc; 4] = [Anc::On, Anc::Adaptive, Anc::Transparency, Anc::Off];
+    pub fn from_value(v: u8) -> Option<Anc> {
+        match v {
+            0 => Some(Anc::Off),
+            1 => Some(Anc::On),
+            2 => Some(Anc::Transparency),
+            4 => Some(Anc::Adaptive),
+            _ => None,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Anc::Off => "Desligado",
+            Anc::On => "ANC",
+            Anc::Transparency => "Transparência",
+            Anc::Adaptive => "Adaptativo",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Anc> {
+        match s.to_lowercase().as_str() {
+            "off" | "desligado" | "normal" => Some(Anc::Off),
+            "anc" | "on" => Some(Anc::On),
+            "transparencia" | "transparência" | "transp" | "ambiente" => Some(Anc::Transparency),
+            "adaptativo" | "adaptive" | "auto" => Some(Anc::Adaptive),
+            _ => None,
+        }
+    }
+}
+
+/// Presets de EQ do N55: (nome, valor escrito, valor reportado = posição na tela do app).
+pub const EQ_PRESETS: [(&str, u8, u8); 6] = [
+    ("Padrão", 0, 0),
+    ("Pop", 4, 1),
+    ("Grave", 6, 2),
+    ("Rock", 2, 3),
+    ("Suave", 7, 4),
+    ("Clássico", 3, 5),
+];
+pub const EQ_CUSTOM_READ: u8 = 6;
+
+pub fn eq_name(read: u8) -> &'static str {
+    EQ_PRESETS
+        .iter()
+        .find(|p| p.2 == read)
+        .map(|p| p.0)
+        .unwrap_or(if read == EQ_CUSTOM_READ { "Personalizado" } else { "?" })
+}
+
+pub fn eq_parse(s: &str) -> Option<(u8, u8)> {
+    let s = s.to_lowercase();
+    let alias = match s.as_str() {
+        "padrao" => "padrão",
+        "classico" => "clássico",
+        "bass" | "subwoofer" => "grave",
+        x => x,
+    };
+    EQ_PRESETS
+        .iter()
+        .find(|p| p.0.to_lowercase() == alias)
+        .map(|p| (p.1, p.2))
+}
+
+// ───────── montagem ─────────
+fn frame(ftype: u8, op: u8, sn: u8, body: &[u8]) -> Vec<u8> {
+    let n = body.len() + 1;
+    let mut v = Vec::with_capacity(n + 10);
+    v.extend_from_slice(&HEADER);
+    v.extend_from_slice(&[ftype, op, (n >> 8) as u8, n as u8, sn]);
+    v.extend_from_slice(body);
+    v.extend_from_slice(&FOOTER);
+    v
+}
+
+pub fn build_set(attr: u8, value: u8, sn: u8) -> Vec<u8> {
+    frame(TYPE_WRITE, OP_SET_INFO, sn, &[0x02, attr, value])
+}
+
+pub fn build_get_battery(sn: u8) -> Vec<u8> {
+    frame(TYPE_READ, OP_GET_INFO, sn, &4u32.to_be_bytes())
+}
+
+pub fn bitmask(ordinals: &[u8]) -> u32 {
+    ordinals.iter().fold(0u32, |m, o| m | (1u32 << o))
+}
+
+pub fn build_get_runinfo(sn: u8) -> Vec<u8> {
+    frame(TYPE_READ, OP_GET_RUN_INFO, sn, &bitmask(&KNOWN_ORDINALS).to_be_bytes())
+}
+
+// ───────── leitura ─────────
+pub fn split_frames(data: &[u8]) -> Vec<&[u8]> {
+    let mut out = vec![];
+    let mut i = 0;
+    while let Some(s) = find(data, &HEADER, i) {
+        match find(data, &FOOTER, s + 3) {
+            Some(e) => {
+                out.push(&data[s..e + 3]);
+                i = e + 3;
+            }
+            None => break,
+        }
+    }
+    out
+}
+
+fn find(h: &[u8], n: &[u8], from: usize) -> Option<usize> {
+    if from >= h.len() {
+        return None;
+    }
+    h[from..].windows(n.len()).position(|w| w == n).map(|p| p + from)
+}
+
+fn tlv_chain(buf: &[u8]) -> Option<BTreeMap<u8, Vec<u8>>> {
+    let mut out = BTreeMap::new();
+    let mut i = 0;
+    while i < buf.len() {
+        let ln = buf[i] as usize;
+        if ln < 1 || i + 1 + ln > buf.len() {
+            return None;
+        }
+        out.insert(buf[i + 1], buf[i + 2..i + 1 + ln].to_vec());
+        i += 1 + ln;
+    }
+    Some(out)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Frame {
+    pub ftype: u8,
+    pub opcode: u8,
+    pub tlvs: BTreeMap<u8, Vec<u8>>,
+    pub raw: Vec<u8>,
+}
+
+pub fn parse_frame(f: &[u8]) -> Option<Frame> {
+    if f.len() < 10 || f[..3] != HEADER || f[f.len() - 3..] != FOOTER {
+        return None;
+    }
+    let n = ((f[5] as usize) << 8) | f[6] as usize;
+    let body = &f[7..f.len() - 3];
+    if body.len() != n {
+        return None;
+    }
+    let prefer: [usize; 3] = if f[3] == TYPE_RESPONSE { [2, 1, 0] } else { [1, 2, 0] };
+    let tlvs = prefer
+        .iter()
+        .filter(|&&s| s <= body.len())
+        .find_map(|&s| tlv_chain(&body[s..]))
+        .unwrap_or_default();
+    Some(Frame { ftype: f[3], opcode: f[4], tlvs, raw: f.to_vec() })
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Battery {
+    pub single: Option<u8>,
+    pub left: Option<u8>,
+    pub right: Option<u8>,
+    pub case: Option<u8>,
+}
+
+impl Battery {
+    pub fn summary(&self) -> String {
+        if self.left.is_some() || self.right.is_some() {
+            let f = |v: Option<u8>| v.map(|x| format!("{x}%")).unwrap_or("?".into());
+            let mut s = format!("E {} · D {}", f(self.left), f(self.right));
+            if let Some(c) = self.case {
+                s += &format!(" · estojo {c}%");
+            }
+            s
+        } else {
+            self.single.map(|x| format!("{x}%")).unwrap_or("?".into())
+        }
+    }
+}
+
+/// O que um frame do fone informa.
+#[derive(Debug, Default, PartialEq)]
+pub struct Update {
+    pub battery_single: Option<u8>,
+    pub values: BTreeMap<u8, u8>,
+    pub unsupported: Vec<u8>,
+    pub is_runinfo: bool,
+}
+
+pub fn interpret(f: &Frame) -> Update {
+    let mut u = Update::default();
+    match f.opcode {
+        OP_GET_INFO if f.ftype == TYPE_RESPONSE => {
+            // N55: aabbcc 00 02 0005 00 <sn> 04 02 <pct> ddeeff -> último byte = bateria
+            let last = f.raw[f.raw.len() - 4];
+            if last <= 100 {
+                u.battery_single = Some(last);
+            }
+        }
+        OP_REPORT => {
+            if let Some(v) = f.tlvs.get(&0x05) {
+                if v.len() == 1 && v[0] <= 100 {
+                    u.battery_single = Some(v[0]);
+                }
+            }
+            if let Some(v) = f.tlvs.get(&0x08) {
+                if v.len() == 1 {
+                    u.values.insert(ORD_ANC, v[0]);
+                }
+            }
+        }
+        OP_GET_RUN_INFO => {
+            u.is_runinfo = true;
+            for (&ord, v) in &f.tlvs {
+                if v.len() != 1 {
+                    continue;
+                }
+                if v[0] == UNSUPPORTED {
+                    u.unsupported.push(ord);
+                } else {
+                    u.values.insert(ord, v[0]);
+                }
+            }
+        }
+        _ => {}
+    }
+    u
+}
+
+// ───────── Fast Pair (canal 10) ─────────
+pub fn parse_fastpair(data: &[u8]) -> Vec<(u8, u8, Vec<u8>)> {
+    let mut out = vec![];
+    let mut i = 0;
+    while i + 4 <= data.len() {
+        let n = ((data[i + 2] as usize) << 8) | data[i + 3] as usize;
+        if i + 4 + n > data.len() {
+            break;
+        }
+        out.push((data[i], data[i + 1], data[i + 4..i + 4 + n].to_vec()));
+        i += 4 + n;
+    }
+    out
+}
+
+/// bit7 = carregando, bits 0-6 = nível; 0xff = desconhecido.
+pub fn fastpair_battery(v: &[u8]) -> Battery {
+    let lvl = |b: Option<&u8>| match b {
+        Some(&b) if b != 0xFF && (b & 0x7F) <= 100 => Some(b & 0x7F),
+        _ => None,
+    };
+    Battery { single: None, left: lvl(v.first()), right: lvl(v.get(1)), case: lvl(v.get(2)) }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct FastPairInfo {
+    pub battery: Option<Battery>,
+    pub firmware: Option<String>,
+}
+
+pub fn fastpair_info(data: &[u8]) -> FastPairInfo {
+    let mut info = FastPairInfo::default();
+    for (g, c, v) in parse_fastpair(data) {
+        if g != 0x03 {
+            continue;
+        }
+        match c {
+            0x03 => info.battery = Some(fastpair_battery(&v)),
+            0x09 => info.firmware = Some(String::from_utf8_lossy(&v).into_owned()),
+            _ => {}
+        }
+    }
+    info
+}
+
+#[allow(dead_code)]
+pub fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    // capturas reais do N55 do Felipe (09/12/2026)
+    const CH11: &str = "aabbcc000200050002040232ddeeffaabbcc0009001d0009020900020a01020b00020c06020f00021200021300021400021501ddeeff";
+    const CH10: &str = "0301000322818603020006c35adb80314e030300033209ff03090005312e302e30030a00080102030405060708";
+
+    #[test]
+    fn builds_match_python_and_s30() {
+        assert_eq!(hex(&build_set(ATTR_ANC, 1, 1)), "aabbcc8008000401020401ddeeff");
+        assert_eq!(hex(&build_set(ATTR_GAME, 1, 1)), "aabbcc8008000401020501ddeeff");
+        assert_eq!(hex(&build_get_battery(2)), "aabbccc00200050200000004ddeeff");
+        assert_eq!(bitmask(&[ORD_ANC, ORD_GAME]), 0x0a00);
+    }
+
+    #[test]
+    fn n55_battery_and_runinfo() {
+        let data = unhex(CH11);
+        let fr = split_frames(&data);
+        assert_eq!(fr.len(), 2);
+        assert_eq!(interpret(&parse_frame(fr[0]).unwrap()).battery_single, Some(50));
+        let u = interpret(&parse_frame(fr[1]).unwrap());
+        assert!(u.is_runinfo);
+        assert_eq!(u.values.get(&ORD_ANC), Some(&0));
+        assert_eq!(u.values.get(&ORD_EQ), Some(&6));
+        assert_eq!(u.values.get(&ORD_WEAR), Some(&1));
+        assert_eq!(u.values.len(), 9);
+    }
+
+    #[test]
+    fn n55_adaptive_readback() {
+        let f = unhex("aabbcc0009001d0009020904020a01020b00020c00020f00021200021300021400021501ddeeff");
+        let u = interpret(&parse_frame(&f).unwrap());
+        assert_eq!(u.values.get(&ORD_ANC).copied().and_then(Anc::from_value), Some(Anc::Adaptive));
+        let ack = parse_frame(&unhex("aabbcc000800020003ddeeff")).unwrap();
+        assert_eq!(ack.opcode, OP_SET_INFO);
+        assert!(ack.tlvs.is_empty());
+    }
+
+    #[test]
+    fn n55_fastpair() {
+        let i = fastpair_info(&unhex(CH10));
+        let b = i.battery.unwrap();
+        assert_eq!((b.left, b.right, b.case), (Some(50), Some(9), None));
+        assert_eq!(i.firmware.as_deref(), Some("1.0.0"));
+    }
+
+    #[test]
+    fn eq_and_anc_names() {
+        assert_eq!(eq_parse("grave"), Some((6, 2)));
+        assert_eq!(eq_parse("classico"), Some((3, 5)));
+        assert_eq!(eq_name(6), "Personalizado");
+        assert_eq!(Anc::parse("adaptativo"), Some(Anc::Adaptive));
+        assert_eq!(Anc::Adaptive as u8, 4);
+    }
+
+    #[test]
+    fn rejects_bad_frames() {
+        assert!(parse_frame(&[0xaa, 0xbb, 0xcc, 0]).is_none());
+        let mut b = unhex("aabbcc000200050002040232ddeeff");
+        b.remove(10);
+        assert!(parse_frame(&b).is_none());
+    }
+}

@@ -1,0 +1,20 @@
+[package]
+name = "haylou-n55"
+version = "1.0.0"
+edition = "2024"
+
+[dependencies]
+eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "glow"] }
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_Networking_WinSock", "Win32_Devices_Bluetooth", "Win32_System_Console", "Win32_Foundation"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "glow", "x11"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true
+codegen-units = 1
+panic = "abort"
