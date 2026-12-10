@@ -17,6 +17,7 @@ Comandos:
   watch [segundos]           mostra mudanças feitas no celular ou nos toques
   fastpair [segundos]        diagnóstico do canal da bateria esquerdo/direito/estojo
   scan                       diagnóstico: pergunta ao fone cada informação do protocolo HOP
+  ble [segundos]             diagnóstico: escuta a bateria anunciada por Bluetooth LE (Fast Pair)
   help";
 
 fn on(s: &str) -> Option<bool> {
@@ -74,6 +75,9 @@ pub fn run(args: Vec<String>) -> i32 {
     if matches!(cmd, "help" | "-h" | "--help") {
         println!("{HELP}");
         return 0;
+    }
+    if cmd == "ble" {
+        return ble_dump(args.get(1).and_then(|s| s.parse().ok()).unwrap_or(30));
     }
     let mac = match device::resolve_mac(mac_arg.as_deref()) {
         Ok(m) => m,
@@ -260,4 +264,36 @@ fn hop_scan(mac: u64) -> i32 {
     }
     s.shutdown();
     0
+}
+
+/// Diagnóstico: escuta anúncios BLE do Fast Pair (0xFE2C) e mostra a bateria que vier neles.
+#[cfg(windows)]
+fn ble_dump(secs: u64) -> i32 {
+    println!("Escutando Bluetooth LE por {secs} s (abra e feche o estojo, tire um fone)...");
+    let w = match crate::ble::watch::start(|addr, rssi, data| {
+        let parsed = match crate::ble::parse_fastpair_adv(&data) {
+            Some((b, c)) => format!(
+                "E {:?}{} · D {:?}{} · estojo {:?}{}",
+                b.left, if c[0] { "⚡" } else { "" },
+                b.right, if c[1] { "⚡" } else { "" },
+                b.case, if c[2] { "⚡" } else { "" }
+            ),
+            None => "sem bateria (modo pareamento ou outro aparelho)".into(),
+        };
+        println!("{} {:>4} dBm  {}  -> {}", crate::rfcomm::fmt_mac(addr), rssi, p::hex(&data), parsed);
+    }) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("Não consegui ligar o scanner BLE: {e}");
+            return 1;
+        }
+    };
+    std::thread::sleep(Duration::from_secs(secs));
+    let _ = w.Stop();
+    0
+}
+#[cfg(not(windows))]
+fn ble_dump(_secs: u64) -> i32 {
+    eprintln!("só no Windows");
+    1
 }
