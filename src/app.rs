@@ -111,8 +111,6 @@ fn start_ble(_sh: Arc<Mutex<Shared>>, _ctx: egui::Context) -> Option<Box<dyn std
 
 enum UiEvent {
     TogglePanel,
-    CycleAnc,
-    ToggleGame,
     ShowPanel,
     Quit,
     Autostart,
@@ -328,26 +326,11 @@ impl App {
                 hotkey_label = "Ctrl+Alt+G".into();
             }
         }
-        // Ctrl+Alt+N = próximo modo de ruído, Ctrl+Alt+J = modo jogo
-        let hk_anc = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyN);
-        let hk_game = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyJ);
-        if let Some(m) = &hk_mgr {
-            let _ = m.register(hk_anc);
-            let _ = m.register(hk_game);
-        }
         {
             let (etx, c) = (etx.clone(), ctx.clone());
-            let (id_anc, id_game) = (hk_anc.id(), hk_game.id());
             GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
                 if e.state == HotKeyState::Pressed {
-                    let ev = if e.id == id_anc {
-                        UiEvent::CycleAnc
-                    } else if e.id == id_game {
-                        UiEvent::ToggleGame
-                    } else {
-                        UiEvent::TogglePanel
-                    };
-                    let _ = etx.send(ev);
+                    let _ = etx.send(UiEvent::TogglePanel);
                     c.request_repaint();
                 }
             }));
@@ -481,34 +464,6 @@ impl App {
         }
     }
 
-    fn current_state(&self) -> device::State {
-        let s = self.shared.lock().unwrap();
-        with_ble(s.device.as_ref().map(|d| d.state()).unwrap_or_default(), &s.ble)
-    }
-
-    fn hotkey_action(&mut self, ev: UiEvent) {
-        let st = self.current_state();
-        if !st.connected {
-            self.flash("Fone desconectado".into(), DIM, 2);
-            return;
-        }
-        match ev {
-            UiEvent::CycleAnc => {
-                let order = Anc::ALL; // ANC, Adaptativo, Transparência, Desligado
-                let i = st.anc().and_then(|a| order.iter().position(|x| *x == a)).map(|i| (i + 1) % order.len()).unwrap_or(0);
-                let next = order[i];
-                self.set(p::ATTR_ANC, next as u8, p::ORD_ANC, next as u8);
-                self.flash(format!("Ruído: {}", next.name()), ACCENT, 2);
-            }
-            UiEvent::ToggleGame => {
-                let on = st.values.get(&p::ORD_GAME) != Some(&1);
-                self.set(p::ATTR_GAME, on as u8, p::ORD_GAME, on as u8);
-                self.flash(format!("Modo jogo {}", if on { "ligado" } else { "desligado" }), ACCENT, 2);
-            }
-            _ => {}
-        }
-    }
-
     /// Aviso de bateria baixa: uma vez em 20% e outra em 10%; volta a avisar depois de carregar.
     fn check_battery(&mut self, st: &device::State) {
         let b = st.battery();
@@ -592,7 +547,6 @@ impl eframe::App for App {
         let events: Vec<UiEvent> = self.events.try_iter().collect();
         for ev in events {
             match ev {
-                UiEvent::CycleAnc | UiEvent::ToggleGame => self.hotkey_action(ev),
                 UiEvent::TogglePanel => {
                     self.mode = if self.mode == Mode::Panel { Mode::Hidden } else { Mode::Panel };
                 }
@@ -931,7 +885,6 @@ impl App {
         let name = st.name.clone().unwrap_or_else(|| "HAYLOU Flowbuds N55".into());
         let fw = st.hop_firmware.clone().or(st.firmware.clone()).unwrap_or_else(|| "—".into());
         ui.label(RichText::new(format!("{name}  ·  firmware {fw}")).color(DIM).size(11.0));
-        ui.label(RichText::new("Atalhos: Ctrl+Alt+N muda o ruído · Ctrl+Alt+J modo jogo").color(DIM).size(11.0));
     }
 
     /// Barra de título: logo + nome, e à direita pin/fechar. Arrastável.
