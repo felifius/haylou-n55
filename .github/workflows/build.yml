@@ -9,8 +9,11 @@ on:
 permissions:
   contents: write
 
+# Só compila quando a mensagem do commit tem [build] (ou rodando à mão em Actions),
+# para não gerar versão a cada ajuste pequeno.
 jobs:
   app:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') || contains(github.event.head_commit.message, '[build]')
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -26,6 +29,7 @@ jobs:
             target/release/n55.exe
 
   widget:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') || contains(github.event.head_commit.message, '[build]')
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
