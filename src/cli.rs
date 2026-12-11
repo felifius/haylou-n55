@@ -18,6 +18,7 @@ Comandos:
   fastpair [segundos]        diagnóstico do canal da bateria esquerdo/direito/estojo
   scan                       diagnóstico: pergunta ao fone cada informação do protocolo HOP
   watch-all [segundos]       diagnóstico: mostra QUALQUER informação do fone que mudar
+  eq-probe                   diagnóstico: só LEITURAS, procura onde o fone guarda o EQ personalizado
   ble [segundos]             diagnóstico: escuta a bateria anunciada por Bluetooth LE (Fast Pair)
   help";
 
@@ -89,6 +90,9 @@ pub fn run(args: Vec<String>) -> i32 {
     };
     if cmd == "scan" {
         return hop_scan(mac);
+    }
+    if cmd == "eq-probe" {
+        return eq_probe(mac);
     }
     if cmd == "watch-all" {
         return watch_all(mac, args.get(1).and_then(|s| s.parse().ok()).unwrap_or(300));
@@ -382,4 +386,47 @@ fn hora() -> String {
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let l = (t + 86400 - 3 * 3600) % 86400;
     format!("{:02}:{:02}:{:02}", l / 3600, (l / 60) % 60, l % 60)
+}
+
+/// Diagnóstico do EQ personalizado: manda só pedidos de LEITURA (tipo c0) em opcodes vizinhos
+/// do 0x12 (que o app usa para gravar as barras) e mostra o que o fone responde.
+fn eq_probe(mac: u64) -> i32 {
+    use crate::rfcomm::Socket;
+    let s = match Socket::connect(mac, p::HOP_CHANNEL) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Canal 11 não abriu: {e}\n(feche o Haylou N55 da bandeja antes)");
+            return 1;
+        }
+    };
+    let _ = s.set_read_timeout(Some(Duration::from_millis(100)));
+    let bodies: [&[u8]; 6] = [&[], &[0x00], &[0x01], &[0x06], &[0, 0, 0, 0], &[0xff, 0xff, 0xff, 0xff]];
+    let mut sn = 0u8;
+    let mut buf = [0u8; 1024];
+    for op in [0x10u8, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18] {
+        println!("== leitura op {op:02x} ==");
+        for b in bodies {
+            sn = sn % 0xFE + 1;
+            let mut f = vec![0xAA, 0xBB, 0xCC, p::TYPE_READ, op];
+            let n = b.len() + 1;
+            f.extend_from_slice(&[(n >> 8) as u8, n as u8, sn]);
+            f.extend_from_slice(b);
+            f.extend_from_slice(&[0xDD, 0xEE, 0xFF]);
+            let _ = s.send_all(&f);
+            let mut got = vec![];
+            let end = std::time::Instant::now() + Duration::from_millis(500);
+            while std::time::Instant::now() < end {
+                if let Ok(n) = s.recv(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    got.extend_from_slice(&buf[..n]);
+                }
+            }
+            let txt = if got.is_empty() { "(nada)".to_string() } else { p::hex(&got) };
+            println!("corpo [{}] -> {txt}", p::hex(b));
+        }
+    }
+    s.shutdown();
+    0
 }
