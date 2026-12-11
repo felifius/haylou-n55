@@ -17,6 +17,7 @@ Comandos:
   watch [segundos]           mostra mudanças feitas no celular ou nos toques
   fastpair [segundos]        diagnóstico do canal da bateria esquerdo/direito/estojo
   scan                       diagnóstico: pergunta ao fone cada informação do protocolo HOP
+  watch-all [segundos]       diagnóstico: mostra QUALQUER informação do fone que mudar
   ble [segundos]             diagnóstico: escuta a bateria anunciada por Bluetooth LE (Fast Pair)
   help";
 
@@ -88,6 +89,9 @@ pub fn run(args: Vec<String>) -> i32 {
     };
     if cmd == "scan" {
         return hop_scan(mac);
+    }
+    if cmd == "watch-all" {
+        return watch_all(mac, args.get(1).and_then(|s| s.parse().ok()).unwrap_or(300));
     }
     if cmd == "fastpair" {
         return fastpair_dump(mac, args.get(1).and_then(|s| s.parse().ok()).unwrap_or(20));
@@ -296,4 +300,86 @@ fn ble_dump(secs: u64) -> i32 {
 fn ble_dump(_secs: u64) -> i32 {
     eprintln!("só no Windows");
     1
+}
+
+/// Diagnóstico: lê tudo (info 0..16 e run-info 2..23) a cada ~2 s e imprime só o que mudar.
+fn watch_all(mac: u64, secs: u64) -> i32 {
+    use crate::rfcomm::Socket;
+    use std::collections::BTreeMap;
+    let s = match Socket::connect(mac, p::HOP_CHANNEL) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Canal 11 não abriu: {e}\n(feche o Haylou N55 da bandeja antes)");
+            return 1;
+        }
+    };
+    let _ = s.set_read_timeout(Some(Duration::from_millis(60)));
+    println!("Observando por {secs} s. Mexa em UMA coisa por vez (app do celular ou toques no fone)");
+    println!("e anote o que fez; cada mudança aparece aqui com o horário. Ctrl+C para sair.\n");
+    let t0 = std::time::Instant::now();
+    let mut last: BTreeMap<String, String> = BTreeMap::new();
+    let mut sn = 0u8;
+    let mut buf = [0u8; 2048];
+    let mut first = true;
+    while t0.elapsed() < Duration::from_secs(secs) {
+        let mut data = vec![];
+        let mut ask = |op: u8, mask: u32, data: &mut Vec<u8>| {
+            sn = sn % 0xFE + 1;
+            let _ = s.send_all(&p::build_read(op, mask, sn));
+            let end = std::time::Instant::now() + Duration::from_millis(140);
+            while std::time::Instant::now() < end {
+                if let Ok(n) = s.recv(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    data.extend_from_slice(&buf[..n]);
+                }
+            }
+        };
+        for bit in 0..17u32 {
+            ask(p::OP_GET_INFO, 1 << bit, &mut data);
+        }
+        ask(p::OP_GET_RUN_INFO, 0x00FF_FFFC, &mut data);
+        let mut now: BTreeMap<String, String> = BTreeMap::new();
+        for fr in p::split_frames(&data) {
+            let Some(f) = p::parse_frame(fr) else { continue };
+            if f.opcode == p::OP_GET_INFO {
+                let body = &f.raw[7..f.raw.len() - 3];
+                if body.len() > 4 {
+                    now.insert(format!("info {:02}", body[3]), p::hex(&body[4..]));
+                }
+            } else if f.opcode == p::OP_GET_RUN_INFO {
+                for (k, v) in &f.tlvs {
+                    now.insert(format!("run  {:02}", k), p::hex(v));
+                }
+            } else {
+                println!("[{}] outro frame: {}", hora(), p::hex(fr));
+            }
+        }
+        for (k, v) in &now {
+            match last.get(k) {
+                Some(old) if old != v => println!("[{}] {k}: {old} -> {v}", hora()),
+                None if !first => println!("[{}] {k}: (novo) {v}", hora()),
+                _ => {}
+            }
+        }
+        if first {
+            println!("[{}] estado inicial: {} itens lidos", hora(), now.len());
+            for (k, v) in &now {
+                println!("          {k} = {v}");
+            }
+            first = false;
+        }
+        last.extend(now);
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    s.shutdown();
+    0
+}
+
+/// Horário local aproximado (UTC-3, Brasília) só para o diagnóstico.
+fn hora() -> String {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let l = (t + 86400 - 3 * 3600) % 86400;
+    format!("{:02}:{:02}:{:02}", l / 3600, (l / 60) % 60, l % 60)
 }

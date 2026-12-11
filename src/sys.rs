@@ -88,3 +88,45 @@ pub fn register_url_protocol() {
 }
 #[cfg(not(windows))]
 pub fn register_url_protocol() {}
+
+// ───────── configurações simples (%APPDATA%\haylou-n55\config.txt, chave=valor) ─────────
+fn config_path() -> std::path::PathBuf {
+    let base = std::env::var_os("APPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    base.join("haylou-n55").join("config.txt")
+}
+
+pub fn config_get(key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(config_path()).ok()?;
+    text.lines().find_map(|l| l.split_once('=').filter(|(k, _)| k.trim() == key).map(|(_, v)| v.trim().to_string()))
+}
+
+pub fn config_set(key: &str, value: &str) {
+    let path = config_path();
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut lines: Vec<String> = text.lines().filter(|l| l.split_once('=').map(|(k, _)| k.trim() != key).unwrap_or(true)).map(String::from).collect();
+    lines.push(format!("{key}={value}"));
+    let _ = std::fs::create_dir_all(path.parent().unwrap());
+    let _ = std::fs::write(path, lines.join("\n") + "\n");
+}
+
+pub fn config_bool(key: &str, default: bool) -> bool {
+    config_get(key).map(|v| v == "1" || v == "true").unwrap_or(default)
+}
+
+/// true quando algum programa está em tela cheia (jogo D3D ou app tela cheia).
+#[cfg(windows)]
+pub fn fullscreen_running() -> bool {
+    use windows_sys::Win32::UI::Shell::SHQueryUserNotificationState;
+    let mut state = 0;
+    unsafe {
+        if SHQueryUserNotificationState(&mut state) != 0 {
+            return false;
+        }
+    }
+    // 2 = QUNS_BUSY (app em tela cheia), 3 = QUNS_RUNNING_D3D_FULL_SCREEN (jogo)
+    state == 2 || state == 3
+}
+#[cfg(not(windows))]
+pub fn fullscreen_running() -> bool {
+    false
+}

@@ -13,7 +13,8 @@ use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuIt
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 const POPUP: Vec2 = Vec2::new(360.0, 214.0);
-const PANEL: Vec2 = Vec2::new(340.0, 468.0);
+const PANEL: Vec2 = Vec2::new(340.0, 500.0);
+const PANEL_MORE: Vec2 = Vec2::new(340.0, 720.0);
 // cores da Xbox Game Bar (tema escuro do Windows 11)
 const BG: Color32 = Color32::from_rgb(0x20, 0x20, 0x20);
 const BORDER: Color32 = Color32::from_rgb(0x3A, 0x3A, 0x3A);
@@ -110,6 +111,8 @@ fn start_ble(_sh: Arc<Mutex<Shared>>, _ctx: egui::Context) -> Option<Box<dyn std
 
 enum UiEvent {
     TogglePanel,
+    CycleAnc,
+    ToggleGame,
     ShowPanel,
     Quit,
     Autostart,
@@ -123,6 +126,16 @@ pub struct App {
     applied: Option<Mode>,
     popup_until: Instant,
     pending: Option<(u8, u8, Instant)>,
+    /// (ordinal, quando) de um comando que o fone não aceitou
+    rejected: Option<(u8, Instant)>,
+    /// texto em destaque no popup (atalho, bateria baixa)
+    alert: Option<(String, Color32)>,
+    battery_warned: u8,
+    auto_game: bool,
+    auto_game_on: bool,
+    fullscreen_hits: u8,
+    last_fs_check: Instant,
+    more_open: bool,
     was_focused: bool,
     shown_at: Instant,
     hotkey_label: String,
@@ -153,6 +166,7 @@ fn worker(rx: Receiver<Cmd>, sh: Arc<Mutex<Shared>>, ctx: egui::Context) {
                         Ok(d) => {
                             let d = Arc::new(d);
                             let _ = d.refresh(); // a resposta chega pelo leitor e redesenha
+                            let _ = d.request_about();
                             let mut s = sh.lock().unwrap();
                             s.device = Some(d);
                             s.popup_request = true;
@@ -314,11 +328,26 @@ impl App {
                 hotkey_label = "Ctrl+Alt+G".into();
             }
         }
+        // Ctrl+Alt+N = próximo modo de ruído, Ctrl+Alt+J = modo jogo
+        let hk_anc = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyN);
+        let hk_game = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyJ);
+        if let Some(m) = &hk_mgr {
+            let _ = m.register(hk_anc);
+            let _ = m.register(hk_game);
+        }
         {
             let (etx, c) = (etx.clone(), ctx.clone());
+            let (id_anc, id_game) = (hk_anc.id(), hk_game.id());
             GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
                 if e.state == HotKeyState::Pressed {
-                    let _ = etx.send(UiEvent::TogglePanel);
+                    let ev = if e.id == id_anc {
+                        UiEvent::CycleAnc
+                    } else if e.id == id_game {
+                        UiEvent::ToggleGame
+                    } else {
+                        UiEvent::TogglePanel
+                    };
+                    let _ = etx.send(ev);
                     c.request_repaint();
                 }
             }));
@@ -381,6 +410,14 @@ impl App {
             applied: None,
             popup_until: Instant::now(),
             pending: None,
+            rejected: None,
+            alert: None,
+            battery_warned: 0,
+            auto_game: sys::config_bool("auto_game", false),
+            auto_game_on: false,
+            fullscreen_hits: 0,
+            last_fs_check: Instant::now(),
+            more_open: false,
             was_focused: false,
             shown_at: Instant::now(),
             hotkey_label,
@@ -422,16 +459,94 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             }
             Mode::Panel => {
+                let size = if self.more_open { PANEL_MORE } else { PANEL };
                 // janela normal: não fica por cima de tudo nem some ao clicar fora
                 ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
-                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(PANEL));
-                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(r - PANEL.x - 24.0, t + 80.0)));
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(r - size.x - 24.0, (t + 80.0).min(b - size.y - 12.0).max(t))));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
         }
         self.shown_at = Instant::now();
         self.was_focused = false;
+    }
+
+    /// Mostra o popup por alguns segundos com um aviso (atalho, bateria).
+    fn flash(&mut self, text: String, color: Color32, secs: u64) {
+        self.alert = Some((text, color));
+        if self.mode != Mode::Panel {
+            self.mode = Mode::Popup;
+            self.popup_until = Instant::now() + Duration::from_secs(secs);
+        }
+    }
+
+    fn current_state(&self) -> device::State {
+        let s = self.shared.lock().unwrap();
+        with_ble(s.device.as_ref().map(|d| d.state()).unwrap_or_default(), &s.ble)
+    }
+
+    fn hotkey_action(&mut self, ev: UiEvent) {
+        let st = self.current_state();
+        if !st.connected {
+            self.flash("Fone desconectado".into(), DIM, 2);
+            return;
+        }
+        match ev {
+            UiEvent::CycleAnc => {
+                let order = Anc::ALL; // ANC, Adaptativo, Transparência, Desligado
+                let i = st.anc().and_then(|a| order.iter().position(|x| *x == a)).map(|i| (i + 1) % order.len()).unwrap_or(0);
+                let next = order[i];
+                self.set(p::ATTR_ANC, next as u8, p::ORD_ANC, next as u8);
+                self.flash(format!("Ruído: {}", next.name()), ACCENT, 2);
+            }
+            UiEvent::ToggleGame => {
+                let on = st.values.get(&p::ORD_GAME) != Some(&1);
+                self.set(p::ATTR_GAME, on as u8, p::ORD_GAME, on as u8);
+                self.flash(format!("Modo jogo {}", if on { "ligado" } else { "desligado" }), ACCENT, 2);
+            }
+            _ => {}
+        }
+    }
+
+    /// Aviso de bateria baixa: uma vez em 20% e outra em 10%; volta a avisar depois de carregar.
+    fn check_battery(&mut self, st: &device::State) {
+        let b = st.battery();
+        let min = [b.left, b.right, b.single].iter().flatten().copied().filter(|&v| v > 0).min();
+        let Some(min) = min else { return };
+        let charging = b.charging[0] || b.charging[1];
+        if min > 25 || charging {
+            self.battery_warned = 0;
+        } else if min <= 10 && self.battery_warned != 10 {
+            self.battery_warned = 10;
+            self.flash(format!("Bateria muito baixa: {min}%"), RED, 8);
+        } else if min <= 20 && self.battery_warned == 0 {
+            self.battery_warned = 20;
+            self.flash(format!("Bateria baixa: {min}%"), YELLOW, 8);
+        }
+    }
+
+    /// Modo jogo automático: liga quando algo fica em tela cheia e desliga quando sai
+    /// (só desliga se foi ele que ligou).
+    fn check_auto_game(&mut self, st: &device::State) {
+        if !self.auto_game || self.last_fs_check.elapsed() < Duration::from_secs(4) {
+            return;
+        }
+        self.last_fs_check = Instant::now();
+        let fs = sys::fullscreen_running();
+        self.fullscreen_hits = if fs { self.fullscreen_hits.saturating_add(1) } else { 0 };
+        let game_on = st.values.get(&p::ORD_GAME) == Some(&1);
+        if self.fullscreen_hits >= 2 && !game_on && !self.auto_game_on {
+            self.auto_game_on = true;
+            self.set(p::ATTR_GAME, 1, p::ORD_GAME, 1);
+            self.flash("Tela cheia: modo jogo ligado".into(), ACCENT, 3);
+        } else if !fs && self.auto_game_on {
+            self.auto_game_on = false;
+            if game_on {
+                self.set(p::ATTR_GAME, 0, p::ORD_GAME, 0);
+                self.flash("Modo jogo desligado".into(), DIM, 3);
+            }
+        }
     }
 
     fn update_tray(&mut self, st: &device::State, connected: bool) {
@@ -465,11 +580,19 @@ impl eframe::App for App {
             // prévia de layout sem fone: HAYLOU_DEMO=popup|panel
             if self.applied.is_none() {
                 self.mode = if m == "popup" { Mode::Popup } else { Mode::Panel };
+                if m == "more" {
+                    self.more_open = true;
+                }
+                if m == "popup" {
+                    self.alert = Some(("Bateria baixa: 18%".into(), YELLOW));
+                }
                 self.popup_until = Instant::now() + Duration::from_secs(60);
             }
         }
-        while let Ok(ev) = self.events.try_recv() {
+        let events: Vec<UiEvent> = self.events.try_iter().collect();
+        for ev in events {
             match ev {
+                UiEvent::CycleAnc | UiEvent::ToggleGame => self.hotkey_action(ev),
                 UiEvent::TogglePanel => {
                     self.mode = if self.mode == Mode::Panel { Mode::Hidden } else { Mode::Panel };
                 }
@@ -500,10 +623,17 @@ impl eframe::App for App {
         let ble = self.shared.lock().unwrap().ble.clone();
         let st = with_ble(dev.as_ref().map(|d| d.state()).unwrap_or_default(), &ble);
         self.update_tray(&st, st.connected);
+        if st.connected {
+            self.check_battery(&st);
+            self.check_auto_game(&st);
+        } else {
+            self.auto_game_on = false;
+        }
 
         let hovered = ctx.input(|i| i.pointer.has_pointer());
         if self.mode == Mode::Popup && !hovered && Instant::now() > self.popup_until {
             self.mode = Mode::Hidden;
+            self.alert = None;
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.mode = Mode::Hidden;
@@ -543,6 +673,10 @@ fn demo_state() -> Option<device::State> {
     st.values.insert(p::ORD_ANC, 2);
     st.values.insert(p::ORD_GAME, 1);
     st.values.insert(p::ORD_EQ, 0);
+    st.values.insert(p::ORD_WEAR, 1);
+    st.values.insert(p::ORD_AUTOPLAY, 1);
+    st.values.insert(p::ORD_WIND, 0);
+    st.hop_firmware = Some("10.10.36".into());
     Some(st)
 }
 
@@ -730,6 +864,76 @@ fn toggle(ui: &mut egui::Ui, on: bool) -> bool {
 }
 
 impl App {
+    fn option_row(&mut self, ui: &mut egui::Ui, st: &device::State, title: &str, sub: &str, attr: u8, ord: u8) {
+        if st.unsupported.contains(&ord) {
+            return;
+        }
+        let Some(&v) = st.values.get(&ord) else { return };
+        let on = v == 1;
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.label(RichText::new(title).size(14.0));
+                ui.label(RichText::new(sub).color(DIM).size(12.0));
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(10.0);
+                if toggle(ui, on) {
+                    self.set(attr, (!on) as u8, ord, (!on) as u8);
+                }
+            });
+        });
+        if let Some((r, t)) = self.rejected {
+            if r == ord && t.elapsed() < Duration::from_secs(6) {
+                ui.label(RichText::new("O fone não aceitou essa mudança").color(YELLOW).size(11.0));
+            }
+        }
+    }
+
+    /// "Mais opções": recursos que o fone informa, automações do PC e "sobre".
+    fn more_ui(&mut self, ui: &mut egui::Ui, st: &device::State) {
+        let w = ui.available_width() - 8.0;
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), egui::Sense::click());
+        if resp.hovered() {
+            ui.painter().rect_filled(rect, 4.0, CARD_HOVER);
+        }
+        ui.painter().text(rect.left_center() + Vec2::new(2.0, 0.0), egui::Align2::LEFT_CENTER, "Mais opções",
+            egui::FontId::new(14.0, egui::FontFamily::Name("sb".into())), TEXT);
+        ui.painter().text(rect.right_center() - Vec2::new(10.0, 0.0), egui::Align2::RIGHT_CENTER,
+            if self.more_open { "\u{E70E}" } else { "\u{E70D}" },
+            egui::FontId::new(12.0, egui::FontFamily::Name("icons".into())), TEXT);
+        if resp.clicked() {
+            self.more_open = !self.more_open;
+            let size = if self.more_open { PANEL_MORE } else { PANEL };
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        }
+        if !self.more_open {
+            return;
+        }
+        self.option_row(ui, st, "Detecção de uso", "Pausa ao tirar o fone do ouvido", p::ATTR_WEAR, p::ORD_WEAR);
+        self.option_row(ui, st, "Reprodução automática", "Volta a tocar ao colocar", p::ATTR_AUTOPLAY, p::ORD_AUTOPLAY);
+        self.option_row(ui, st, "Redução de vento", "Menos ruído de vento no microfone", p::ATTR_WIND, p::ORD_WIND);
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.label(RichText::new("Modo jogo automático").size(14.0));
+                ui.label(RichText::new("Liga quando algo abre em tela cheia").color(DIM).size(12.0));
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(10.0);
+                if toggle(ui, self.auto_game) {
+                    self.auto_game = !self.auto_game;
+                    sys::config_set("auto_game", if self.auto_game { "1" } else { "0" });
+                }
+            });
+        });
+        ui.add_space(4.0);
+        let name = st.name.clone().unwrap_or_else(|| "HAYLOU Flowbuds N55".into());
+        let fw = st.hop_firmware.clone().or(st.firmware.clone()).unwrap_or_else(|| "—".into());
+        ui.label(RichText::new(format!("{name}  ·  firmware {fw}")).color(DIM).size(11.0));
+        ui.label(RichText::new("Atalhos: Ctrl+Alt+N muda o ruído · Ctrl+Alt+J modo jogo").color(DIM).size(11.0));
+    }
+
     /// Barra de título: logo + nome, e à direita pin/fechar. Arrastável.
     /// Barra de título: logo + nome; à direita minimizar/fechar. Arrastável.
     /// A área de arrasto é criada ANTES dos botões, para os botões ficarem por cima e receberem o clique.
@@ -762,7 +966,11 @@ impl App {
         ui.add_space(6.0);
         let anc = st.anc().map(|a| a.name()).unwrap_or("—");
         let eq = st.values.get(&p::ORD_EQ).map(|v| p::eq_name(*v)).unwrap_or("—");
-        ui.label(RichText::new(format!("Conectado  ·  Ruído: {anc}  ·  EQ: {eq}")).color(DIM).size(12.0));
+        if let Some((text, color)) = &self.alert {
+            ui.label(sb(text.clone(), 14.0).color(*color));
+        } else {
+            ui.label(RichText::new(format!("Conectado  ·  Ruído: {anc}  ·  EQ: {eq}")).color(DIM).size(12.0));
+        }
         ui.add_space(4.0);
         if row_link(ui, "Abrir painel") {
             self.mode = Mode::Panel;
@@ -776,6 +984,9 @@ impl App {
                 st2.values.insert(ord, v);
                 ui.ctx().request_repaint_after(Duration::from_millis(200));
             } else {
+                if st.values.get(&ord) != Some(&v) {
+                    self.rejected = Some((ord, Instant::now()));
+                }
                 self.pending = None;
             }
         }
@@ -853,6 +1064,9 @@ impl App {
         if cur_eq == Some(p::EQ_CUSTOM_READ) {
             ui.label(RichText::new("O personalizado é ajustado no app do celular").color(DIM).size(11.0));
         }
+        ui.add_space(6.0);
+        separator(ui);
+        self.more_ui(ui, st);
 
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
             let hk = if self.hotkey_label.is_empty() { "Ícone da bandeja".to_string() } else { self.hotkey_label.clone() };

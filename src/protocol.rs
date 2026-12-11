@@ -147,6 +147,10 @@ pub fn build_get_battery(sn: u8) -> Vec<u8> {
 /// Info bit 10 (achado com `n55 scan` em 09/12/2026): bateria por lado.
 /// Resposta: aabbcc 00 02 0008 00 <sn> 04 0a <esq> <dir> <estojo> <?> ddeeff (ff = sem leitura)
 pub const INFO_TWS_BATTERY: u8 = 0x0A;
+pub fn build_get_info_bit(bit: u8, sn: u8) -> Vec<u8> {
+    frame(TYPE_READ, OP_GET_INFO, sn, &(1u32 << bit).to_be_bytes())
+}
+
 pub fn build_get_tws_battery(sn: u8) -> Vec<u8> {
     frame(TYPE_READ, OP_GET_INFO, sn, &(1u32 << INFO_TWS_BATTERY).to_be_bytes())
 }
@@ -252,6 +256,8 @@ impl Battery {
 pub struct Update {
     pub battery_single: Option<u8>,
     pub tws: Option<Battery>,
+    pub name: Option<String>,
+    pub firmware: Option<String>,
     pub values: BTreeMap<u8, u8>,
     pub unsupported: Vec<u8>,
     pub is_runinfo: bool,
@@ -267,6 +273,18 @@ pub fn interpret(f: &Frame) -> Update {
                 match body[3] {
                     // N55: 00 <sn> 04 02 <pct>
                     0x02 if body[4] <= 100 => u.battery_single = Some(body[4]),
+                    // info bit 0: nome (texto com zeros no fim)
+                    0x00 => {
+                        let t: Vec<u8> = body[4..].iter().copied().take_while(|&b| b != 0).collect();
+                        u.name = Some(String::from_utf8_lossy(&t).trim().to_string());
+                    }
+                    // info bit 1: versão do firmware em bytes (ex.: 10 10 36 00 00 00)
+                    0x01 => {
+                        let v: Vec<String> = body[4..].iter().rev().skip_while(|&&b| b == 0).collect::<Vec<_>>().into_iter().rev().map(|b| format!("{b:02x}")).collect();
+                        if !v.is_empty() {
+                            u.firmware = Some(v.join("."));
+                        }
+                    }
                     INFO_TWS_BATTERY if body.len() >= 7 => {
                         let lvl = |b: u8| if b != 0xFF && (b & 0x7F) <= 100 { Some(b & 0x7F) } else { None };
                         u.tws = Some(Battery { single: None, left: lvl(body[4]), right: lvl(body[5]), case: lvl(body[6]), ..Default::default() });
@@ -366,6 +384,18 @@ pub fn hex(b: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn about() {
+        let name = p_hex("aabbcc00020019000114004841594c4f5520466c6f7762756473204e35350000ddeeff");
+        assert_eq!(interpret(&parse_frame(&name).unwrap()).name.as_deref(), Some("HAYLOU Flowbuds N55"));
+        let fw = p_hex("aabbcc0002000a00020701101036000000ddeeff");
+        assert_eq!(interpret(&parse_frame(&fw).unwrap()).firmware.as_deref(), Some("10.10.36"));
+    }
+
+    fn p_hex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
 
     #[test]
     fn tws_battery() {

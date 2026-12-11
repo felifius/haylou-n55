@@ -16,6 +16,8 @@ pub struct State {
     pub values: BTreeMap<u8, u8>,
     pub unsupported: BTreeSet<u8>,
     pub runinfo_count: u64,
+    pub name: Option<String>,
+    pub hop_firmware: Option<String>,
 }
 
 impl State {
@@ -199,6 +201,12 @@ impl Device {
         self.shared.0.lock().unwrap().connected
     }
 
+    /// Nome e versão do firmware (info bits 0 e 1).
+    pub fn request_about(&self) -> io::Result<()> {
+        self.sock.send_all(&p::build_get_info_bit(0, self.next_sn()))?;
+        self.sock.send_all(&p::build_get_info_bit(1, self.next_sn()))
+    }
+
     pub fn refresh(&self) -> io::Result<()> {
         self.sock.send_all(&p::build_get_battery(self.next_sn()))?;
         self.sock.send_all(&p::build_get_tws_battery(self.next_sn()))?;
@@ -262,6 +270,12 @@ fn reader(sock: Arc<Socket>, shared: Shared, on_change: Option<OnChange>) {
                     let u = p::interpret(&f);
                     if let Some(b) = u.battery_single {
                         st.hop_battery = Some(b);
+                    }
+                    if u.name.is_some() {
+                        st.name = u.name.clone();
+                    }
+                    if u.firmware.is_some() {
+                        st.hop_firmware = u.firmware.clone();
                     }
                     if let Some(b) = u.tws {
                         st.fastpair = Some(b); // mesma estrutura: esquerdo/direito/estojo
