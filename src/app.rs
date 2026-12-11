@@ -14,7 +14,7 @@ use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIc
 
 const POPUP: Vec2 = Vec2::new(360.0, 214.0);
 const PANEL: Vec2 = Vec2::new(340.0, 500.0);
-const PANEL_MORE: Vec2 = Vec2::new(340.0, 720.0);
+const PANEL_MORE: Vec2 = Vec2::new(340.0, 560.0);
 // cores da Xbox Game Bar (tema escuro do Windows 11)
 const BG: Color32 = Color32::from_rgb(0x20, 0x20, 0x20);
 const BORDER: Color32 = Color32::from_rgb(0x3A, 0x3A, 0x3A);
@@ -129,10 +129,6 @@ pub struct App {
     /// texto em destaque no popup (atalho, bateria baixa)
     alert: Option<(String, Color32)>,
     battery_warned: u8,
-    auto_game: bool,
-    auto_game_on: bool,
-    fullscreen_hits: u8,
-    last_fs_check: Instant,
     more_open: bool,
     was_focused: bool,
     shown_at: Instant,
@@ -396,10 +392,6 @@ impl App {
             rejected: None,
             alert: None,
             battery_warned: 0,
-            auto_game: sys::config_bool("auto_game", false),
-            auto_game_on: false,
-            fullscreen_hits: 0,
-            last_fs_check: Instant::now(),
             more_open: false,
             was_focused: false,
             shown_at: Instant::now(),
@@ -481,29 +473,6 @@ impl App {
         }
     }
 
-    /// Modo jogo automático: liga quando algo fica em tela cheia e desliga quando sai
-    /// (só desliga se foi ele que ligou).
-    fn check_auto_game(&mut self, st: &device::State) {
-        if !self.auto_game || self.last_fs_check.elapsed() < Duration::from_secs(4) {
-            return;
-        }
-        self.last_fs_check = Instant::now();
-        let fs = sys::fullscreen_running();
-        self.fullscreen_hits = if fs { self.fullscreen_hits.saturating_add(1) } else { 0 };
-        let game_on = st.values.get(&p::ORD_GAME) == Some(&1);
-        if self.fullscreen_hits >= 2 && !game_on && !self.auto_game_on {
-            self.auto_game_on = true;
-            self.set(p::ATTR_GAME, 1, p::ORD_GAME, 1);
-            self.flash("Tela cheia: modo jogo ligado".into(), ACCENT, 3);
-        } else if !fs && self.auto_game_on {
-            self.auto_game_on = false;
-            if game_on {
-                self.set(p::ATTR_GAME, 0, p::ORD_GAME, 0);
-                self.flash("Modo jogo desligado".into(), DIM, 3);
-            }
-        }
-    }
-
     fn update_tray(&mut self, st: &device::State, connected: bool) {
         let b = st.battery();
         let tip = if connected {
@@ -579,9 +548,6 @@ impl eframe::App for App {
         self.update_tray(&st, st.connected);
         if st.connected {
             self.check_battery(&st);
-            self.check_auto_game(&st);
-        } else {
-            self.auto_game_on = false;
         }
 
         let hovered = ctx.input(|i| i.pointer.has_pointer());
@@ -865,22 +831,8 @@ impl App {
             return;
         }
         self.option_row(ui, st, "Detecção de uso", "Pausa ao tirar o fone do ouvido", p::ATTR_WEAR, p::ORD_WEAR);
-        self.option_row(ui, st, "Reprodução automática", "Volta a tocar ao colocar", p::ATTR_AUTOPLAY, p::ORD_AUTOPLAY);
-        self.option_row(ui, st, "Redução de vento", "Menos ruído de vento no microfone", p::ATTR_WIND, p::ORD_WIND);
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.label(RichText::new("Modo jogo automático").size(14.0));
-                ui.label(RichText::new("Liga quando algo abre em tela cheia").color(DIM).size(12.0));
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(10.0);
-                if toggle(ui, self.auto_game) {
-                    self.auto_game = !self.auto_game;
-                    sys::config_set("auto_game", if self.auto_game { "1" } else { "0" });
-                }
-            });
-        });
+        // Reprodução automática: o fone informa (ordinal 0x0A), mas recusou o attr 0x06;
+        // volta quando o comando certo for descoberto pela gravação do celular.
         ui.add_space(4.0);
         let name = st.name.clone().unwrap_or_else(|| "HAYLOU Flowbuds N55".into());
         let fw = st.hop_firmware.clone().or(st.firmware.clone()).unwrap_or_else(|| "—".into());
