@@ -228,6 +228,8 @@ pub struct Battery {
     pub left: Option<u8>,
     pub right: Option<u8>,
     pub case: Option<u8>,
+    /// carregando: esquerdo, direito, estojo (só o anúncio BLE informa)
+    pub charging: [bool; 3],
 }
 
 impl Battery {
@@ -267,7 +269,7 @@ pub fn interpret(f: &Frame) -> Update {
                     0x02 if body[4] <= 100 => u.battery_single = Some(body[4]),
                     INFO_TWS_BATTERY if body.len() >= 7 => {
                         let lvl = |b: u8| if b != 0xFF && (b & 0x7F) <= 100 { Some(b & 0x7F) } else { None };
-                        u.tws = Some(Battery { single: None, left: lvl(body[4]), right: lvl(body[5]), case: lvl(body[6]) });
+                        u.tws = Some(Battery { single: None, left: lvl(body[4]), right: lvl(body[5]), case: lvl(body[6]), ..Default::default() });
                     }
                     _ => {}
                 }
@@ -332,7 +334,7 @@ pub fn fastpair_battery(v: &[u8]) -> Battery {
         Some(&b) if b != 0xFF && (b & 0x7F) <= 100 => Some(b & 0x7F),
         _ => None,
     };
-    Battery { single: None, left: lvl(v.first()), right: lvl(v.get(1)), case: lvl(v.get(2)) }
+    Battery { single: None, left: lvl(v.first()), right: lvl(v.get(1)), case: lvl(v.get(2)), ..Default::default() }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -369,7 +371,7 @@ mod tests {
     fn tws_battery() {
         let raw = [0xaa,0xbb,0xcc,0x00,0x02,0x00,0x08,0x00,0x0b,0x04,0x0a,0x64,0x5a,0xff,0x00,0xdd,0xee,0xff];
         let u = interpret(&parse_frame(&raw).unwrap());
-        assert_eq!(u.tws, Some(Battery { single: None, left: Some(100), right: Some(90), case: None }));
+        assert_eq!(u.tws, Some(Battery { single: None, left: Some(100), right: Some(90), case: None, ..Default::default() }));
         assert_eq!(u.battery_single, None);
         let raw = [0xaa,0xbb,0xcc,0x00,0x02,0x00,0x05,0x00,0x03,0x04,0x02,0x64,0xdd,0xee,0xff];
         assert_eq!(interpret(&parse_frame(&raw).unwrap()).battery_single, Some(100));

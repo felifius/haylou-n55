@@ -32,6 +32,7 @@ const RED: Color32 = Color32::from_rgb(0xFF, 0x99, 0xA4);
 const IC_MIN: &str = "\u{E921}";
 const IC_CLOSE: &str = "\u{E8BB}";
 const IC_CHEVRON: &str = "\u{E76C}";
+const IC_CHARGING: &str = "\u{E945}";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Mode {
@@ -49,6 +50,62 @@ struct Shared {
     device: Option<Arc<Device>>,
     popup_request: bool,
     last_error: Option<String>,
+    /// bateria de 1 em 1% do anúncio BLE (Fast Pair) e quando chegou
+    ble: Option<(p::Battery, Instant)>,
+}
+
+/// Junta a bateria do canal de controle (10 em 10%) com a do anúncio BLE (1 em 1%, se recente).
+fn with_ble(mut st: device::State, ble: &Option<(p::Battery, Instant)>) -> device::State {
+    let b = merged_battery(&st, ble);
+    st.fastpair = Some(b);
+    st
+}
+
+fn merged_battery(st: &device::State, ble: &Option<(p::Battery, Instant)>) -> p::Battery {
+    let mut b = st.battery();
+    if let Some((x, t)) = ble {
+        if t.elapsed() < Duration::from_secs(90) && st.connected {
+            if x.left.is_some() || x.right.is_some() {
+                b.left = x.left.or(b.left);
+                b.right = x.right.or(b.right);
+                b.charging[0] = x.charging[0];
+                b.charging[1] = x.charging[1];
+            }
+            if x.case.is_some() {
+                b.case = x.case;
+                b.charging[2] = x.charging[2];
+            }
+        }
+    }
+    b
+}
+
+/// Liga o scanner BLE e guarda a bateria anunciada pelo NOSSO fone
+/// (o endereço BLE muda, mas os 4 últimos bytes são os mesmos do endereço clássico).
+#[cfg(windows)]
+fn start_ble(sh: Arc<Mutex<Shared>>, ctx: egui::Context) -> Option<Box<dyn std::any::Any>> {
+    let w = crate::ble::watch::start(move |addr, _rssi, data| {
+        let Some((b, _)) = crate::ble::parse_fastpair_adv(&data) else { return };
+        if b.left == Some(0) && b.right == Some(0) {
+            return; // fones guardados / sem leitura
+        }
+        let mac = sh.lock().unwrap().device.as_ref().map(|d| d.mac);
+        let mac = match mac {
+            Some(m) => m,
+            None => return,
+        };
+        if addr & 0xFFFF_FFFF != mac & 0xFFFF_FFFF {
+            return;
+        }
+        sh.lock().unwrap().ble = Some((b, Instant::now()));
+        ctx.request_repaint();
+    })
+    .ok()?;
+    Some(Box::new(w))
+}
+#[cfg(not(windows))]
+fn start_ble(_sh: Arc<Mutex<Shared>>, _ctx: egui::Context) -> Option<Box<dyn std::any::Any>> {
+    None
 }
 
 enum UiEvent {
@@ -70,6 +127,7 @@ pub struct App {
     shown_at: Instant,
     hotkey_label: String,
     _hotkeys: Option<GlobalHotKeyManager>,
+    _ble: Option<Box<dyn std::any::Any>>,
     tray: Option<TrayIcon>,
     tray_tip: String,
     tray_level: u8,
@@ -129,12 +187,15 @@ fn worker(rx: Receiver<Cmd>, sh: Arc<Mutex<Shared>>, ctx: egui::Context) {
 fn state_json(sh: &Arc<Mutex<Shared>>) -> String {
     use crate::bridge::{js, opt};
     let s = sh.lock().unwrap();
-    let st = s.device.as_ref().map(|d| d.state()).unwrap_or_default();
+    let st = with_ble(s.device.as_ref().map(|d| d.state()).unwrap_or_default(), &s.ble);
     let b = st.battery();
     let eq = st.values.get(&p::ORD_EQ).copied();
     format!(
-        "{{\"ok\":true,\"connected\":{},\"left\":{},\"right\":{},\"case\":{},\"single\":{},\"anc\":{},\"game\":{},\"eq\":{},\"eq_name\":{},\"firmware\":{},\"error\":{}}}",
+        "{{\"ok\":true,\"connected\":{},\"charging\":[{},{},{}],\"left\":{},\"right\":{},\"case\":{},\"single\":{},\"anc\":{},\"game\":{},\"eq\":{},\"eq_name\":{},\"firmware\":{},\"error\":{}}}",
         st.connected,
+        b.charging[0],
+        b.charging[1],
+        b.charging[2],
         opt(b.left),
         opt(b.right),
         opt(b.case),
@@ -311,6 +372,7 @@ impl App {
             (tray, Some(auto))
         };
 
+        let ble = start_ble(shared.clone(), ctx.clone());
         App {
             tx,
             shared,
@@ -323,6 +385,7 @@ impl App {
             shown_at: Instant::now(),
             hotkey_label,
             _hotkeys: hk_mgr,
+            _ble: ble,
             tray,
             tray_tip: String::new(),
             tray_level: 0,
@@ -434,7 +497,8 @@ impl eframe::App for App {
             self.mode = Mode::Popup;
             self.popup_until = Instant::now() + Duration::from_secs(6);
         }
-        let st = dev.as_ref().map(|d| d.state()).unwrap_or_default();
+        let ble = self.shared.lock().unwrap().ble.clone();
+        let st = with_ble(dev.as_ref().map(|d| d.state()).unwrap_or_default(), &ble);
         self.update_tray(&st, st.connected);
 
         let hovered = ctx.input(|i| i.pointer.has_pointer());
@@ -454,7 +518,8 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let dev = self.shared.lock().unwrap().device.clone();
-        let st = demo_state().unwrap_or_else(|| dev.as_ref().map(|d| d.state()).unwrap_or_default());
+        let ble = self.shared.lock().unwrap().ble.clone();
+        let st = demo_state().unwrap_or_else(|| with_ble(dev.as_ref().map(|d| d.state()).unwrap_or_default(), &ble));
         let err = self.shared.lock().unwrap().last_error.clone();
         let frame = egui::Frame::new()
             .fill(BG)
@@ -474,7 +539,7 @@ impl eframe::App for App {
 fn demo_state() -> Option<device::State> {
     std::env::var("HAYLOU_DEMO").ok()?;
     let mut st = device::State { connected: true, ..Default::default() };
-    st.fastpair = Some(p::Battery { single: None, left: Some(80), right: Some(76), case: Some(30) });
+    st.fastpair = Some(p::Battery { single: None, left: Some(80), right: Some(76), case: Some(30), charging: [false, true, false] });
     st.values.insert(p::ORD_ANC, 2);
     st.values.insert(p::ORD_GAME, 1);
     st.values.insert(p::ORD_EQ, 0);
@@ -574,13 +639,21 @@ fn section(ui: &mut egui::Ui, title: &str) {
     ui.label(sb(title, 14.0));
 }
 
-fn battery_block(ui: &mut egui::Ui, label: &str, v: Option<u8>, big: f32, w: f32) {
+fn battery_block(ui: &mut egui::Ui, label: &str, v: Option<u8>, chg: bool, big: f32, w: f32) {
     ui.vertical(|ui| {
         ui.set_width(w);
         ui.spacing_mut().item_spacing.y = 2.0;
         ui.label(RichText::new(label).color(DIM).size(12.0));
         let txt = v.map(|x| format!("{x}%")).unwrap_or("—".into());
-        ui.label(sb(txt, big).color(if v.is_some() { TEXT } else { DIM }));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(sb(txt, big).color(if v.is_some() { TEXT } else { DIM }));
+            if chg {
+                // raio da fonte de ícones do Windows = carregando
+                ui.label(RichText::new(IC_CHARGING).size(big * 0.5).family(egui::FontFamily::Name("icons".into())).color(ACCENT))
+                    .on_hover_text("Carregando");
+            }
+        });
         ui.add_space(4.0);
         let (rect, _) = ui.allocate_exact_size(Vec2::new(w - 12.0, 3.0), egui::Sense::hover());
         ui.painter().rect_filled(rect, 1.5, TRACK);
@@ -598,12 +671,12 @@ fn battery_row(ui: &mut egui::Ui, b: &p::Battery, big: f32) {
         ui.spacing_mut().item_spacing.x = 0.0;
         if b.left.is_some() || b.right.is_some() || b.case.is_some() {
             let w = full / 3.0;
-            battery_block(ui, "Esquerdo", b.left, big, w);
-            battery_block(ui, "Direito", b.right, big, w);
-            battery_block(ui, "Estojo", b.case, big, w);
+            battery_block(ui, "Esquerdo", b.left, b.charging[0], big, w);
+            battery_block(ui, "Direito", b.right, b.charging[1], big, w);
+            battery_block(ui, "Estojo", b.case, b.charging[2], big, w);
         } else {
             // só o nível geral (o canal Fast Pair ainda não respondeu)
-            battery_block(ui, "Fones", b.single, big, full / 3.0);
+            battery_block(ui, "Fones", b.single, false, big, full / 3.0);
         }
     });
 }

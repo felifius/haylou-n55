@@ -7,6 +7,7 @@ use crate::protocol::Battery;
 
 /// Lê os campos do service data FE2C (sem os 2 bytes do UUID). Devolve a bateria, se houver.
 pub fn parse_fastpair_adv(data: &[u8]) -> Option<(Battery, [bool; 3])> {
+    // obs.: E e D = 0 junto aparece quando os fones estão guardados; quem usa decide ignorar
     if data.len() < 2 {
         return None; // 3 bytes = só o model id (modo de pareamento), sem bateria
     }
@@ -23,7 +24,7 @@ pub fn parse_fastpair_adv(data: &[u8]) -> Option<(Battery, [bool; 3])> {
             let lvl = |b: u8| if b & 0x7F <= 100 { Some(b & 0x7F) } else { None };
             let chg = |b: u8| b & 0x80 != 0 && b & 0x7F <= 100;
             return Some((
-                Battery { single: None, left: lvl(v[0]), right: lvl(v[1]), case: lvl(v[2]) },
+                Battery { single: None, left: lvl(v[0]), right: lvl(v[1]), case: lvl(v[2]), charging: [chg(v[0]), chg(v[1]), chg(v[2])] },
                 [chg(v[0]), chg(v[1]), chg(v[2])],
             ));
         }

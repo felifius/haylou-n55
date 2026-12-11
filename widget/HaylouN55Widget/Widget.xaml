@@ -62,17 +62,17 @@
                     </Grid.ColumnDefinitions>
                     <StackPanel Grid.Column="0">
                         <TextBlock x:Name="LabelL" Text="Esquerdo" Style="{StaticResource Small}"/>
-                        <TextBlock x:Name="BatL" Text="—" Style="{StaticResource Big}"/>
+                        <StackPanel Orientation="Horizontal"><TextBlock x:Name="BatL" Text="—" Style="{StaticResource Big}"/><FontIcon x:Name="ChgL" Glyph="&#xE945;" FontSize="14" Foreground="{StaticResource Accent}" Margin="4,0,0,4" VerticalAlignment="Center" Visibility="Collapsed"/></StackPanel>
                         <ProgressBar x:Name="BarL" Style="{StaticResource Bar}"/>
                     </StackPanel>
                     <StackPanel Grid.Column="1" x:Name="ColR">
                         <TextBlock Text="Direito" Style="{StaticResource Small}"/>
-                        <TextBlock x:Name="BatR" Text="—" Style="{StaticResource Big}"/>
+                        <StackPanel Orientation="Horizontal"><TextBlock x:Name="BatR" Text="—" Style="{StaticResource Big}"/><FontIcon x:Name="ChgR" Glyph="&#xE945;" FontSize="14" Foreground="{StaticResource Accent}" Margin="4,0,0,4" VerticalAlignment="Center" Visibility="Collapsed"/></StackPanel>
                         <ProgressBar x:Name="BarR" Style="{StaticResource Bar}"/>
                     </StackPanel>
                     <StackPanel Grid.Column="2" x:Name="ColC">
                         <TextBlock Text="Estojo" Style="{StaticResource Small}"/>
-                        <TextBlock x:Name="BatC" Text="—" Style="{StaticResource Big}"/>
+                        <StackPanel Orientation="Horizontal"><TextBlock x:Name="BatC" Text="—" Style="{StaticResource Big}"/><FontIcon x:Name="ChgC" Glyph="&#xE945;" FontSize="14" Foreground="{StaticResource Accent}" Margin="4,0,0,4" VerticalAlignment="Center" Visibility="Collapsed"/></StackPanel>
                         <ProgressBar x:Name="BarC" Style="{StaticResource Bar}"/>
                     </StackPanel>
                 </Grid>

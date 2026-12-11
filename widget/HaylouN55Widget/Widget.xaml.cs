@@ -98,6 +98,16 @@ namespace HaylouN55Widget
             SetBat(BatL, BarL, split ? l : single);
             SetBat(BatR, BarR, r);
             SetBat(BatC, BarC, c);
+            bool[] chg = { false, false, false };
+            if (st.ContainsKey("charging") && st.GetNamedValue("charging").ValueType == JsonValueType.Array)
+            {
+                var arr = st.GetNamedArray("charging");
+                for (int i = 0; i < 3 && i < arr.Count; i++)
+                    chg[i] = arr[i].ValueType == JsonValueType.Boolean && arr[i].GetBoolean();
+            }
+            ChgL.Visibility = split && chg[0] ? Visibility.Visible : Visibility.Collapsed;
+            ChgR.Visibility = chg[1] ? Visibility.Visible : Visibility.Collapsed;
+            ChgC.Visibility = chg[2] ? Visibility.Visible : Visibility.Collapsed;
             string ancName = AncName(Num(st, "anc"));
             string eqName = st.ContainsKey("eq_name") && st.GetNamedValue("eq_name").ValueType == JsonValueType.String
                 ? st.GetNamedString("eq_name") : "—";
