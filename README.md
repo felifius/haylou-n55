@@ -46,15 +46,6 @@ It only talks to the earbuds over Bluetooth and, on the same PC, to its Game Bar
 
 Este programa não envia nenhuma informação para a internet nem para outros computadores. Ele só fala com o fone por Bluetooth e, no próprio PC, com o widget da Game Bar.
 
-## Code signing policy / Política de assinatura de código
-
-Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org) (pending approval).
-
-- Committers and reviewers: [felifius](https://github.com/felifius)
-- Approvers: [felifius](https://github.com/felifius)
-
-Only binaries built by the GitHub Actions workflow in this repository from this repository's source are signed, and every release is approved by hand.
-
 ## License
 
 MIT, see [LICENSE](LICENSE).
