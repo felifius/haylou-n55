@@ -14,6 +14,8 @@ Comandos:
   anc <anc|adaptativo|transparencia|off>
   game <on|off>
   eq <padrão|pop|grave|rock|suave|clássico>
+  eq-custom <10 ganhos>      EQ personalizado, de -12 a 12, das barras 31 Hz .. 16 kHz
+                             ex.: eq-custom -12 1 0 0 0 2 2 2 4 0
   watch [segundos]           mostra mudanças feitas no celular ou nos toques
   fastpair [segundos]        diagnóstico do canal da bateria esquerdo/direito/estojo
   scan                       diagnóstico: pergunta ao fone cada informação do protocolo HOP
@@ -147,6 +149,23 @@ pub fn run(args: Vec<String>) -> i32 {
                 };
                 println!("Enviado: EQ {arg1}");
                 report(d.set_confirm(p::ATTR_EQ, w, p::ORD_EQ)?, r);
+            }
+            "eq-custom" => {
+                let txt = args[1..].join(" ");
+                let Some(g) = p::parse_gains(&txt) else {
+                    println!("use: eq-custom <10 números de -12 a 12>  (31 62 125 250 500 1k 2k 4k 8k 16k)");
+                    return Ok(1);
+                };
+                println!("Enviado: EQ personalizado {}", p::gains_string(&g));
+                d.set_custom_eq(&g)?;
+                std::thread::sleep(Duration::from_millis(800));
+                d.refresh_wait(Duration::from_secs(3))?;
+                let got = d.state().values.get(&p::ORD_EQ).copied();
+                match got {
+                    Some(v) if v == p::EQ_CUSTOM_READ => println!("Confirmado: o fone está no EQ Personalizado."),
+                    Some(v) => println!("Atenção: o fone reporta EQ {} ({v}), não Personalizado.", p::eq_name(v)),
+                    None => println!("Sem resposta do fone sobre o EQ."),
+                }
             }
             "watch" => {
                 let secs: u64 = arg1.parse().unwrap_or(180);

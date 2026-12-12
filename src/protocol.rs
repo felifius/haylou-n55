@@ -18,6 +18,8 @@ pub const OP_GET_INFO: u8 = 0x02;
 pub const OP_SET_INFO: u8 = 0x08;
 pub const OP_GET_RUN_INFO: u8 = 0x09;
 pub const OP_REPORT: u8 = 0x0E;
+/// "Enviar arquivo" do app oficial (BtSendFile2DevRequest): é por aqui que vai o EQ personalizado.
+pub const OP_SEND_FILE: u8 = 0x12;
 
 pub const HOP_CHANNEL: u8 = 11;
 pub const FASTPAIR_CHANNEL: u8 = 10;
@@ -161,6 +163,55 @@ pub fn bitmask(ordinals: &[u8]) -> u32 {
 
 pub fn build_get_runinfo(sn: u8) -> Vec<u8> {
     frame(TYPE_READ, OP_GET_RUN_INFO, sn, &bitmask(&KNOWN_ORDINALS).to_be_bytes())
+}
+
+// ───────── EQ personalizado ─────────
+// Tirado do app oficial 1.5.3 (CustomsEqInfo.getEqByteArray + BtSendFile2DevRequest):
+// o app manda um TEXTO "ganhoE,ganhoD,N,tipo,ganho,freq,Q,...," duas vezes, separado por \n,
+// no opcode 0x12 com params = <len16> 01 <texto>. O padrão do N55 (modelo T021) vem de
+// assets/eq/s35/default_eq.txt: 10 filtros tipo 1 (pico), Q 1.0, ganho -12..+12 dB.
+pub const EQ_BANDS: [u16; 10] = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+pub const EQ_BAND_LABELS: [&str; 10] = ["31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"];
+pub const EQ_MIN: i8 = -12;
+pub const EQ_MAX: i8 = 12;
+
+pub fn custom_eq_text(gains: &[i8; 10]) -> String {
+    let mut s = String::from("0.0,0.0,10,");
+    let items: Vec<String> = EQ_BANDS
+        .iter()
+        .zip(gains)
+        .map(|(f, g)| format!("1,{}.0,{f},1.0", (*g).clamp(EQ_MIN, EQ_MAX)))
+        .collect();
+    s.push_str(&items.join(","));
+    s.push(',');
+    format!("{s}\n{s}")
+}
+
+pub fn build_custom_eq(gains: &[i8; 10], sn: u8) -> Vec<u8> {
+    let text = custom_eq_text(gains);
+    let b = text.as_bytes();
+    let mut body = vec![(b.len() >> 8) as u8, b.len() as u8, 0x01];
+    body.extend_from_slice(b);
+    frame(TYPE_READ, OP_SEND_FILE, sn, &body)
+}
+
+/// "-12,1,0,0,0,2,2,2,4,0" -> ganhos (aceita espaço ou vírgula)
+pub fn parse_gains(s: &str) -> Option<[i8; 10]> {
+    let v: Vec<i8> = s
+        .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .filter(|x| !x.is_empty())
+        .map(|x| x.parse::<i8>().ok())
+        .collect::<Option<_>>()?;
+    if v.len() != 10 || v.iter().any(|g| *g < EQ_MIN || *g > EQ_MAX) {
+        return None;
+    }
+    let mut out = [0i8; 10];
+    out.copy_from_slice(&v);
+    Some(out)
+}
+
+pub fn gains_string(g: &[i8; 10]) -> String {
+    g.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",")
 }
 
 // ───────── leitura ─────────
@@ -384,6 +435,21 @@ pub fn hex(b: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_eq() {
+        // mesmo texto que o app gera para o padrão (assets/eq/s35/default_eq.txt + ",")
+        let flat = "0.0,0.0,10,1,0.0,31,1.0,1,0.0,62,1.0,1,0.0,125,1.0,1,0.0,250,1.0,1,0.0,500,1.0,1,0.0,1000,1.0,1,0.0,2000,1.0,1,0.0,4000,1.0,1,0.0,8000,1.0,1,0.0,16000,1.0,";
+        assert_eq!(custom_eq_text(&[0; 10]), format!("{flat}\n{flat}"));
+        let g = parse_gains("-12,1,0,0,0,2,2,2,4,0").unwrap();
+        assert!(custom_eq_text(&g).starts_with("0.0,0.0,10,1,-12.0,31,1.0,1,1.0,62,1.0,"));
+        let f = build_custom_eq(&[0; 10], 5);
+        let n = custom_eq_text(&[0; 10]).len();
+        assert_eq!(&f[..8], &[0xAA, 0xBB, 0xCC, 0xC0, 0x12, ((n + 4) >> 8) as u8, (n + 4) as u8, 5]);
+        assert_eq!(&f[8..11], &[(n >> 8) as u8, n as u8, 1]);
+        assert!(parse_gains("1,2,3").is_none());
+        assert!(parse_gains("13,0,0,0,0,0,0,0,0,0").is_none());
+    }
 
     #[test]
     fn about() {

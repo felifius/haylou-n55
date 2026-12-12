@@ -213,6 +213,12 @@ impl Device {
         self.sock.send_all(&p::build_get_runinfo(self.next_sn()))
     }
 
+    /// EQ personalizado: 10 ganhos de -12 a +12 dB (31 Hz .. 16 kHz). O fone passa para "Personalizado".
+    pub fn set_custom_eq(&self, gains: &[i8; 10]) -> io::Result<()> {
+        log(&format!("EQ personalizado: {}", p::gains_string(gains)));
+        self.sock.send_all(&p::build_custom_eq(gains, self.next_sn()))
+    }
+
     pub fn set(&self, attr: u8, value: u8) -> io::Result<()> {
         self.sock.send_all(&p::build_set(attr, value, self.next_sn()))
     }

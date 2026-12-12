@@ -15,6 +15,8 @@ use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIc
 const POPUP: Vec2 = Vec2::new(360.0, 214.0);
 const PANEL: Vec2 = Vec2::new(340.0, 500.0);
 const PANEL_MORE: Vec2 = Vec2::new(340.0, 560.0);
+/// altura extra quando as barras do EQ personalizado aparecem
+const EQ_EXTRA: f32 = 190.0;
 // cores da Xbox Game Bar (tema escuro do Windows 11)
 const BG: Color32 = Color32::from_rgb(0x20, 0x20, 0x20);
 const BORDER: Color32 = Color32::from_rgb(0x3A, 0x3A, 0x3A);
@@ -44,6 +46,7 @@ enum Mode {
 
 enum Cmd {
     Set { attr: u8, value: u8, ordinal: u8 },
+    CustomEq([i8; 10]),
 }
 
 #[derive(Default)]
@@ -130,6 +133,9 @@ pub struct App {
     alert: Option<(String, Color32)>,
     battery_warned: u8,
     more_open: bool,
+    /// barras do EQ personalizado (guardadas no config.txt, o fone não devolve os valores)
+    eq_gains: [i8; 10],
+    eq_open: bool,
     was_focused: bool,
     shown_at: Instant,
     hotkey_label: String,
@@ -178,6 +184,15 @@ fn worker(rx: Receiver<Cmd>, sh: Arc<Mutex<Shared>>, ctx: egui::Context) {
             Ok(Cmd::Set { attr, value, ordinal }) => {
                 if let Some(d) = sh.lock().unwrap().device.clone() {
                     let _ = d.set_confirm(attr, value, ordinal);
+                }
+                ctx.request_repaint();
+            }
+            Ok(Cmd::CustomEq(g)) => {
+                if let Some(d) = sh.lock().unwrap().device.clone() {
+                    if d.set_custom_eq(&g).is_ok() {
+                        std::thread::sleep(Duration::from_millis(600));
+                        let _ = d.refresh_wait(Duration::from_secs(3));
+                    }
                 }
                 ctx.request_repaint();
             }
@@ -240,6 +255,12 @@ fn start_bridge(sh: Arc<Mutex<Shared>>, tx: Sender<Cmd>, ctx: egui::Context) {
                 "0" | "off" => set(p::ATTR_GAME, 0, p::ORD_GAME),
                 _ => bad(),
             },
+            "eq" if arg.to_lowercase().starts_with("personalizado") || arg.to_lowercase() == "custom" => {
+                let g = sys::config_get("eq_custom").and_then(|v| p::parse_gains(&v)).unwrap_or([0; 10]);
+                let _ = tx.lock().unwrap().send(Cmd::CustomEq(g));
+                ctx.request_repaint();
+                "{\"ok\":true}".to_string()
+            }
             "eq" => match p::eq_parse(&arg) {
                 Some((w, _)) => set(p::ATTR_EQ, w, p::ORD_EQ),
                 None => bad(),
@@ -393,6 +414,8 @@ impl App {
             alert: None,
             battery_warned: 0,
             more_open: false,
+            eq_gains: sys::config_get("eq_custom").and_then(|v| p::parse_gains(&v)).unwrap_or([0; 10]),
+            eq_open: false,
             was_focused: false,
             shown_at: Instant::now(),
             hotkey_label,
@@ -434,7 +457,7 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             }
             Mode::Panel => {
-                let size = if self.more_open { PANEL_MORE } else { PANEL };
+                let size = self.panel_size();
                 // janela normal: não fica por cima de tudo nem some ao clicar fora
                 ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
@@ -506,6 +529,9 @@ impl eframe::App for App {
                 self.mode = if m == "popup" { Mode::Popup } else { Mode::Panel };
                 if m == "more" {
                     self.more_open = true;
+                }
+                if m == "eq" {
+                    self.eq_gains = [-12, 1, 0, 0, 0, 2, 2, 2, 4, 0];
                 }
                 if m == "popup" {
                     self.alert = Some(("Bateria baixa: 18%".into(), YELLOW));
@@ -592,7 +618,8 @@ fn demo_state() -> Option<device::State> {
     st.fastpair = Some(p::Battery { single: None, left: Some(80), right: Some(76), case: Some(30), charging: [false, true, false] });
     st.values.insert(p::ORD_ANC, 2);
     st.values.insert(p::ORD_GAME, 1);
-    st.values.insert(p::ORD_EQ, 0);
+    let eq = if std::env::var("HAYLOU_DEMO").as_deref() == Ok("eq") { p::EQ_CUSTOM_READ } else { 0 };
+    st.values.insert(p::ORD_EQ, eq);
     st.values.insert(p::ORD_WEAR, 1);
     st.values.insert(p::ORD_AUTOPLAY, 1);
     st.values.insert(p::ORD_WIND, 0);
@@ -810,6 +837,61 @@ impl App {
         }
     }
 
+    fn panel_size(&self) -> Vec2 {
+        let base = if self.more_open { PANEL_MORE } else { PANEL };
+        if self.eq_open { base + Vec2::new(0.0, EQ_EXTRA) } else { base }
+    }
+
+    fn send_custom_eq(&mut self) {
+        sys::config_set("eq_custom", &p::gains_string(&self.eq_gains));
+        self.pending = Some((p::ORD_EQ, p::EQ_CUSTOM_READ, Instant::now()));
+        self.tx.send(Cmd::CustomEq(self.eq_gains)).ok();
+    }
+
+    /// As 10 barras do EQ personalizado, como no app do celular (31 Hz .. 16 kHz, -12 a +12).
+    /// Envia ao soltar a barra, para não mandar um comando a cada pixel.
+    fn custom_eq_ui(&mut self, ui: &mut egui::Ui) {
+        let w = ui.available_width() - 8.0;
+        let col = w / 10.0;
+        let mut send = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.spacing_mut().slider_width = 120.0;
+            for i in 0..10 {
+                ui.allocate_ui_with_layout(Vec2::new(col, 168.0), egui::Layout::top_down(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(format!("{:+}", self.eq_gains[i]).replace("+0", "0")).size(11.0));
+                    let mut v = self.eq_gains[i] as i32;
+                    let r = ui.add(
+                        egui::Slider::new(&mut v, p::EQ_MIN as i32..=p::EQ_MAX as i32)
+                            .vertical()
+                            .show_value(false)
+                            .step_by(1.0),
+                    );
+                    if v as i8 != self.eq_gains[i] {
+                        self.eq_gains[i] = v as i8;
+                        if !r.dragged() {
+                            send = true; // clique ou teclado
+                        }
+                    }
+                    if r.drag_stopped() {
+                        send = true;
+                    }
+                    ui.label(RichText::new(p::EQ_BAND_LABELS[i]).color(DIM).size(10.0));
+                });
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui.small_button("Zerar").clicked() {
+                self.eq_gains = [0; 10];
+                send = true;
+            }
+            ui.label(RichText::new("dB por faixa (Hz)").color(DIM).size(11.0));
+        });
+        if send {
+            self.send_custom_eq();
+        }
+    }
+
     /// "Mais opções": recursos que o fone informa, automações do PC e "sobre".
     fn more_ui(&mut self, ui: &mut egui::Ui, st: &device::State) {
         let w = ui.available_width() - 8.0;
@@ -824,8 +906,7 @@ impl App {
             egui::FontId::new(12.0, egui::FontFamily::Name("icons".into())), TEXT);
         if resp.clicked() {
             self.more_open = !self.more_open;
-            let size = if self.more_open { PANEL_MORE } else { PANEL };
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(self.panel_size()));
         }
         if !self.more_open {
             return;
@@ -952,6 +1033,7 @@ impl App {
         let cur_eq = st.values.get(&p::ORD_EQ).copied();
         let label = cur_eq.map(|v| p::eq_name(v)).unwrap_or("—");
         let mut pick: Option<(u8, u8)> = None;
+        let mut pick_custom = false;
         egui::ComboBox::from_id_salt("eq")
             .width(ui.available_width() - 8.0)
             .height(260.0)
@@ -962,12 +1044,24 @@ impl App {
                         pick = Some((wv, r));
                     }
                 }
+                if ui.selectable_label(cur_eq == Some(p::EQ_CUSTOM_READ), RichText::new("Personalizado").size(14.0)).clicked() {
+                    pick_custom = true;
+                }
             });
         if let Some((wv, r)) = pick {
             self.set(p::ATTR_EQ, wv, p::ORD_EQ, r);
         }
-        if cur_eq == Some(p::EQ_CUSTOM_READ) {
-            ui.label(RichText::new("O personalizado é ajustado no app do celular").color(DIM).size(11.0));
+        if pick_custom {
+            self.send_custom_eq();
+        }
+        let want = cur_eq == Some(p::EQ_CUSTOM_READ);
+        if want != self.eq_open {
+            self.eq_open = want;
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(self.panel_size()));
+        }
+        if self.eq_open {
+            ui.add_space(6.0);
+            self.custom_eq_ui(ui);
         }
         ui.add_space(6.0);
         separator(ui);
