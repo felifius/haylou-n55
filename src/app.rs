@@ -14,9 +14,10 @@ use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuIt
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 const POPUP: Vec2 = Vec2::new(360.0, 214.0);
-const PANEL: Vec2 = Vec2::new(340.0, 500.0);
-const PANEL_MORE: Vec2 = Vec2::new(340.0, 560.0);
+const PANEL: Vec2 = Vec2::new(340.0, 552.0);
+const PANEL_MORE: Vec2 = Vec2::new(340.0, 612.0);
 const EQ_WIN: Vec2 = Vec2::new(340.0, 660.0);
+const TOUCH_WIN: Vec2 = Vec2::new(340.0, 492.0);
 // cores da Xbox Game Bar (tema escuro do Windows 11)
 const BG: Color32 = Color32::from_rgb(0x20, 0x20, 0x20);
 const BORDER: Color32 = Color32::from_rgb(0x3A, 0x3A, 0x3A);
@@ -47,6 +48,7 @@ enum Mode {
 enum Cmd {
     Set { attr: u8, value: u8, ordinal: u8 },
     CustomEq([i8; 10]),
+    Gesture { gtype: u8, left: u8, right: u8 },
 }
 
 #[derive(Default)]
@@ -146,6 +148,12 @@ pub struct App {
     profiles: Vec<eq::Profile>,
     eq_active: Option<String>,
     eq_edit: Option<EqEdit>,
+    /// janela "Toques dos fones" (abas Esquerdo/Direito)
+    touch_win: bool,
+    touch_pos: egui::Pos2,
+    touch_side: usize,
+    gestures: [(u8, u8); 4],
+    touch_sent: Option<Instant>,
     was_focused: bool,
     shown_at: Instant,
     hotkey_label: String,
@@ -205,6 +213,11 @@ fn worker(rx: Receiver<Cmd>, sh: Arc<Mutex<Shared>>, ctx: egui::Context) {
                     }
                 }
                 ctx.request_repaint();
+            }
+            Ok(Cmd::Gesture { gtype, left, right }) => {
+                if let Some(d) = sh.lock().unwrap().device.clone() {
+                    let _ = d.set_gesture(gtype, left, right);
+                }
             }
             Err(RecvTimeoutError::Timeout) => {
                 if let Some(d) = dev.filter(|d| d.is_connected()) {
@@ -429,6 +442,11 @@ impl App {
             profiles: eq::load(),
             eq_active: eq::active(),
             eq_edit: None,
+            touch_win: false,
+            touch_pos: egui::pos2(100.0, 100.0),
+            touch_side: 0,
+            gestures: sys::config_get("gestures").and_then(|v| p::parse_gestures(&v)).unwrap_or(p::GESTURE_DEFAULTS),
+            touch_sent: None,
             was_focused: false,
             shown_at: Instant::now(),
             hotkey_label,
@@ -548,6 +566,10 @@ impl eframe::App for App {
                     self.eq_pos = egui::pos2(1920.0 - 340.0 * 2.0 - 40.0, 80.0);
                     self.eq_active = Some("Jogos".into());
                 }
+                if m == "toques" {
+                    self.touch_win = true;
+                    self.touch_pos = egui::pos2(1920.0 - 340.0 * 2.0 - 40.0, 80.0);
+                }
                 if m == "eqedit" {
                     self.eq_edit = Some(EqEdit { idx: Some(1), name: "Jogos".into(), gains: [-4, -3, -2, -1, 0, 1, 3, 5, 4, 2] });
                 }
@@ -630,6 +652,10 @@ impl eframe::App for App {
         if self.eq_win && self.mode == Mode::Panel {
             let ctx = ui.ctx().clone();
             self.eq_window(&ctx, &st);
+        }
+        if self.touch_win && self.mode == Mode::Panel {
+            let ctx = ui.ctx().clone();
+            self.touch_window(&ctx);
         }
     }
 }
@@ -830,6 +856,25 @@ fn gain_sliders(ui: &mut egui::Ui, gains: &mut [i8; 10], enabled: bool) -> bool 
     send
 }
 
+/// Desenho simples de um fone (cabeça redonda + haste), espelhado para o lado direito.
+fn earbud(painter: &egui::Painter, c: egui::Pos2, right: bool) {
+    let dir = if right { 1.0 } else { -1.0 };
+    let head = c + Vec2::new(-10.0 * dir, -12.0);
+    let stem = egui::Rect::from_center_size(c + Vec2::new(4.0 * dir, 14.0), Vec2::new(14.0, 46.0));
+    painter.rect_filled(stem, 7.0, Color32::from_gray(0xE6));
+    painter.circle_filled(head, 22.0, Color32::from_gray(0xF2));
+    painter.circle_filled(head + Vec2::new(-9.0 * dir, -2.0), 9.0, Color32::from_gray(0x55));
+    // área de toque na haste
+    painter.circle_stroke(stem.center() + Vec2::new(0.0, -10.0), 9.0, Stroke::new(1.5, ACCENT));
+    painter.text(
+        c + Vec2::new(40.0 * dir, -4.0),
+        if right { egui::Align2::LEFT_CENTER } else { egui::Align2::RIGHT_CENTER },
+        "toque aqui",
+        egui::FontId::proportional(11.0),
+        ACCENT,
+    );
+}
+
 /// Linha clicável com seta, como "Gerenciar todos os dispositivos  >".
 fn row_link(ui: &mut egui::Ui, text: &str) -> bool {
     let w = ui.available_width() - 8.0;
@@ -905,6 +950,135 @@ impl App {
         eq::set_active(&pr.name);
         self.eq_active = Some(pr.name);
         self.send_gains(pr.gains);
+    }
+
+    fn send_gesture(&mut self, gtype: usize, left: u8, right: u8) {
+        self.gestures[gtype] = (left, right);
+        sys::config_set("gestures", &p::gestures_string(&self.gestures));
+        self.touch_sent = Some(Instant::now());
+        self.tx.send(Cmd::Gesture { gtype: gtype as u8, left, right }).ok();
+    }
+
+    /// Janela "Toques dos fones", ao lado do painel (opção B: abas Esquerdo/Direito).
+    fn touch_window(&mut self, ctx: &egui::Context) {
+        let builder = egui::ViewportBuilder::default()
+            .with_title("Toques dos fones")
+            .with_inner_size(TOUCH_WIN)
+            .with_position(self.touch_pos)
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_resizable(false)
+            .with_taskbar(false);
+        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("toques"), builder, |ui, _class| {
+            if ui.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
+                self.touch_win = false;
+            }
+            let frame = egui::Frame::new()
+                .fill(BG)
+                .stroke(Stroke::new(1.0, BORDER))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin { left: 14, right: 6, top: 4, bottom: 12 });
+            frame.show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                self.touch_ui(ui);
+            });
+        });
+    }
+
+    fn touch_ui(&mut self, ui: &mut egui::Ui) {
+        let w = ui.available_width();
+        let (rect, drag) = ui.allocate_exact_size(Vec2::new(w, 34.0), egui::Sense::click_and_drag());
+        if drag.drag_started() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        bar.label(RichText::new("Toques dos fones").size(14.0));
+        bar.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if title_button(ui, IC_CLOSE, 10.0, TEXT, "Fechar") {
+                self.touch_win = false;
+            }
+        });
+
+        // abas Esquerdo / Direito
+        ui.add_space(4.0);
+        let tw = (ui.available_width() - 8.0 - 6.0) / 2.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for (i, name) in ["Esquerdo", "Direito"].iter().enumerate() {
+                if tile(ui, name, self.touch_side == i, tw, 34.0) {
+                    self.touch_side = i;
+                }
+            }
+        });
+
+        // desenho do fone do lado escolhido
+        ui.add_space(6.0);
+        let full = ui.available_width() - 8.0;
+        let (r, _) = ui.allocate_exact_size(Vec2::new(full, 92.0), egui::Sense::hover());
+        ui.painter().rect_filled(r, 4.0, CARD);
+        earbud(ui.painter(), r.center(), self.touch_side == 1);
+        ui.painter().text(
+            r.left_bottom() + Vec2::new(10.0, -8.0),
+            egui::Align2::LEFT_BOTTOM,
+            if self.touch_side == 0 { "Fone esquerdo" } else { "Fone direito" },
+            egui::FontId::proportional(11.0),
+            DIM,
+        );
+
+        ui.add_space(6.0);
+        let side = self.touch_side;
+        let mut change: Option<(usize, u8)> = None;
+        for t in 0..4 {
+            let cur = if side == 0 { self.gestures[t].0 } else { self.gestures[t].1 };
+            ui.horizontal(|ui| {
+                ui.set_height(40.0);
+                ui.label(RichText::new(p::GESTURE_TYPES[t]).size(14.0));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(8.0);
+                    egui::ComboBox::from_id_salt(("toque", t, side))
+                        .width(150.0)
+                        .height(320.0)
+                        .selected_text(p::gesture_fun_name(cur))
+                        .show_ui(ui, |ui| {
+                            for (code, name) in p::GESTURE_FUNS {
+                                if ui.selectable_label(cur == code, name).clicked() && cur != code {
+                                    change = Some((t, code));
+                                }
+                            }
+                        });
+                });
+            });
+            if t < 3 {
+                separator(ui);
+            }
+        }
+        if let Some((t, code)) = change {
+            let (mut l, mut r) = self.gestures[t];
+            if side == 0 { l = code } else { r = code }
+            self.send_gesture(t, l, r);
+        }
+
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            ui.horizontal(|ui| {
+                let link = ui.add(egui::Label::new(RichText::new("Restaurar padrão").color(ACCENT).size(13.0)).sense(egui::Sense::click()));
+                if link.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if link.clicked() {
+                    for (t, (l, r)) in p::GESTURE_DEFAULTS.iter().enumerate() {
+                        self.send_gesture(t, *l, *r);
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(10.0);
+                    if self.touch_sent.is_some_and(|t| t.elapsed() < Duration::from_secs(4)) {
+                        ui.label(RichText::new("Enviado ao fone").color(DIM).size(12.0));
+                        ui.ctx().request_repaint_after(Duration::from_millis(500));
+                    }
+                });
+            });
+            separator(ui);
+        });
     }
 
     /// Janela própria do equalizador, ao lado do painel.
@@ -1223,11 +1397,24 @@ impl App {
         } else {
             label.to_string()
         };
+        let r = ui.ctx().input(|i| i.viewport().outer_rect).unwrap_or(egui::Rect::from_min_size(egui::pos2(600.0, 80.0), PANEL));
+        let side_pos = egui::pos2((r.left() - EQ_WIN.x - 8.0).max(0.0), r.top());
         if row_link(ui, &label) {
             self.eq_win = !self.eq_win;
             if self.eq_win {
-                let r = ui.ctx().input(|i| i.viewport().outer_rect).unwrap_or(egui::Rect::from_min_size(egui::pos2(600.0, 80.0), PANEL));
-                self.eq_pos = egui::pos2((r.left() - EQ_WIN.x - 8.0).max(0.0), r.top());
+                self.touch_win = false;
+                self.eq_pos = side_pos;
+            }
+        }
+        ui.add_space(6.0);
+        separator(ui);
+
+        if row_link(ui, "Toques dos fones") {
+            self.touch_win = !self.touch_win;
+            if self.touch_win {
+                self.eq_win = false;
+                self.eq_edit = None;
+                self.touch_pos = side_pos;
             }
         }
         ui.add_space(6.0);

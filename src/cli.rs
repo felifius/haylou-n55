@@ -17,6 +17,11 @@ Comandos:
   eq-custom <10 ganhos>      EQ personalizado, de -12 a 12, das barras 31 Hz .. 16 kHz
                              ex.: eq-custom -12 1 0 0 0 2 2 2 4 0
   eq-raw \"<texto>\"            diagnóstico: manda o texto do EQ como o app (ganhoE,ganhoD,N,tipo,ganho,freq,Q,...)
+  toque <tipo> <esq> <dir>   muda um toque. tipo: unico|duplo|triplo|longo
+                             função: nada|play|anterior|proxima|vol+|vol-|anc|assistente
+                             ex.: toque duplo play anc
+  toques                     diagnóstico: lê a configuração dos toques (resposta crua)
+  toques-padrao              volta os 4 toques para o padrão do N55
   watch [segundos]           mostra mudanças feitas no celular ou nos toques
   fastpair [segundos]        diagnóstico do canal da bateria esquerdo/direito/estojo
   scan                       diagnóstico: pergunta ao fone cada informação do protocolo HOP
@@ -93,6 +98,32 @@ pub fn run(args: Vec<String>) -> i32 {
     };
     if cmd == "scan" {
         return hop_scan(mac);
+    }
+    if cmd == "toque" || cmd == "toques" || cmd == "toques-padrao" {
+        let mut frames: Vec<(String, Vec<u8>)> = vec![];
+        if cmd == "toque" {
+            let t = args.get(1).and_then(|s| p::gesture_type_parse(s));
+            let l = args.get(2).and_then(|s| p::gesture_fun_parse(s));
+            let r = args.get(3).and_then(|s| p::gesture_fun_parse(s));
+            let (Some(t), Some(l), Some(r)) = (t, l, r) else {
+                println!("use: toque <unico|duplo|triplo|longo> <esquerdo> <direito>\nfunções: nada play anterior proxima vol+ vol- anc assistente");
+                return 1;
+            };
+            println!(
+                "{}: esquerdo = {}, direito = {}",
+                p::GESTURE_TYPES[t as usize],
+                p::gesture_fun_name(l),
+                p::gesture_fun_name(r)
+            );
+            frames.push(("mudar".into(), p::build_gesture(t, l, r, 1)));
+        }
+        if cmd == "toques-padrao" {
+            for (t, (l, r)) in p::GESTURE_DEFAULTS.iter().enumerate() {
+                frames.push((p::GESTURE_TYPES[t].into(), p::build_gesture(t as u8, *l, *r, t as u8 + 1)));
+            }
+        }
+        frames.push(("ler".into(), p::build_get_gestures(9)));
+        return raw_exchange(mac, &frames);
     }
     if cmd == "eq-probe" {
         return eq_probe(mac);
@@ -419,6 +450,43 @@ fn hora() -> String {
 
 /// Diagnóstico do EQ personalizado: manda só pedidos de LEITURA (tipo c0) em opcodes vizinhos
 /// do 0x12 (que o app usa para gravar as barras) e mostra o que o fone responde.
+/// Manda quadros crus no canal 11 e mostra o que o fone responde (o app precisa estar fechado).
+fn raw_exchange(mac: u64, frames: &[(String, Vec<u8>)]) -> i32 {
+    use crate::rfcomm::Socket;
+    let s = match Socket::connect(mac, p::HOP_CHANNEL) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Canal 11 não abriu: {e}\n(feche o Haylou N55 da bandeja antes)");
+            return 1;
+        }
+    };
+    let _ = s.set_read_timeout(Some(Duration::from_millis(100)));
+    let mut buf = [0u8; 1024];
+    for (label, f) in frames {
+        println!("{label}: enviado {}", p::hex(f));
+        let _ = s.send_all(f);
+        let mut got = vec![];
+        let end = std::time::Instant::now() + Duration::from_millis(800);
+        while std::time::Instant::now() < end {
+            if let Ok(n) = s.recv(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+        }
+        let frs = p::split_frames(&got);
+        if frs.is_empty() {
+            println!("  resposta: {}", if got.is_empty() { "(nada)".to_string() } else { p::hex(&got) });
+        }
+        for fr in frs {
+            println!("  resposta: {}", p::hex(fr));
+        }
+    }
+    s.shutdown();
+    0
+}
+
 fn eq_probe(mac: u64) -> i32 {
     use crate::rfcomm::Socket;
     let s = match Socket::connect(mac, p::HOP_CHANNEL) {

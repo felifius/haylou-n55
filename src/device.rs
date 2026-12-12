@@ -225,6 +225,12 @@ impl Device {
         self.sock.send_all(&p::build_eq_text(text, self.next_sn()))
     }
 
+    /// Toques: tipo 0..3 (único, duplo, triplo, longo) e a função de cada lado (protocol::GESTURE_FUNS).
+    pub fn set_gesture(&self, gtype: u8, left: u8, right: u8) -> io::Result<()> {
+        log(&format!("Toque {gtype}: E={left} D={right}"));
+        self.sock.send_all(&p::build_gesture(gtype, left, right, self.next_sn()))
+    }
+
     pub fn set(&self, attr: u8, value: u8) -> io::Result<()> {
         self.sock.send_all(&p::build_set(attr, value, self.next_sn()))
     }

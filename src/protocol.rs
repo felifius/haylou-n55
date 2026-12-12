@@ -209,6 +209,87 @@ pub fn build_eq_text(text: &str, sn: u8) -> Vec<u8> {
     frame(TYPE_READ, OP_SEND_FILE, sn, &body)
 }
 
+// ───────── toques dos fones (gestos) ─────────
+// Do app oficial (N55 = modelo T021): SET_DEVICE_CONFIG op 0xF2, config 2 (botões personalizados).
+// corpo = [tam=5, 00, 02, tipo, funçãoE, funçãoD]. Leitura: op 0xF3 com corpo [00, 02].
+pub const OP_SET_CONFIG: u8 = 0xF2;
+pub const OP_GET_CONFIG: u8 = 0xF3;
+pub const CONFIG_BUTTONS: u16 = 2;
+pub const GESTURE_TYPES: [&str; 4] = ["Toque único", "Toque duplo", "Toque triplo", "Toque longo"];
+/// (código, nome) na ordem do menu
+pub const GESTURE_FUNS: [(u8, &str); 8] = [
+    (255, "Nada"),
+    (1, "Tocar/pausar"),
+    (2, "Faixa anterior"),
+    (3, "Próxima faixa"),
+    (4, "Aumentar volume"),
+    (5, "Diminuir volume"),
+    (6, "Modo de ruído"),
+    (0, "Assistente de voz"),
+];
+/// Padrão do N55: [tipo] = (esquerdo, direito)
+pub const GESTURE_DEFAULTS: [(u8, u8); 4] = [(255, 255), (1, 1), (2, 3), (6, 6)];
+
+pub fn gesture_fun_name(code: u8) -> &'static str {
+    GESTURE_FUNS.iter().find(|f| f.0 == code).map(|f| f.1).unwrap_or("?")
+}
+
+/// "unico|duplo|triplo|longo" ou 0..3
+pub fn gesture_type_parse(s: &str) -> Option<u8> {
+    let s = s.to_lowercase();
+    Some(match s.as_str() {
+        "0" | "unico" | "único" | "1x" => 0,
+        "1" | "duplo" | "2x" => 1,
+        "2" | "triplo" | "3x" => 2,
+        "3" | "longo" => 3,
+        _ => return None,
+    })
+}
+
+/// nome curto ou código numérico
+pub fn gesture_fun_parse(s: &str) -> Option<u8> {
+    let s = s.to_lowercase();
+    Some(match s.as_str() {
+        "nada" | "nenhum" | "255" => 255,
+        "assistente" | "0" => 0,
+        "play" | "pausa" | "tocar" | "1" => 1,
+        "anterior" | "voltar" | "2" => 2,
+        "proxima" | "próxima" | "3" => 3,
+        "vol+" | "volume+" | "4" => 4,
+        "vol-" | "volume-" | "5" => 5,
+        "anc" | "ruido" | "ruído" | "6" => 6,
+        _ => s.parse().ok()?,
+    })
+}
+
+pub fn build_gesture(gtype: u8, left: u8, right: u8, sn: u8) -> Vec<u8> {
+    let id = CONFIG_BUTTONS.to_be_bytes();
+    frame(TYPE_READ, OP_SET_CONFIG, sn, &[5, id[0], id[1], gtype, left, right])
+}
+
+pub fn build_get_gestures(sn: u8) -> Vec<u8> {
+    let id = CONFIG_BUTTONS.to_be_bytes();
+    frame(TYPE_READ, OP_GET_CONFIG, sn, &[id[0], id[1]])
+}
+
+/// "t:E,D;..." (4 tipos) <-> mapa
+pub fn gestures_string(g: &[(u8, u8); 4]) -> String {
+    g.iter().map(|(l, r)| format!("{l},{r}")).collect::<Vec<_>>().join(";")
+}
+
+pub fn parse_gestures(s: &str) -> Option<[(u8, u8); 4]> {
+    let mut out = GESTURE_DEFAULTS;
+    let parts: Vec<&str> = s.split(';').collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    for (i, p) in parts.iter().enumerate() {
+        let (l, r) = p.split_once(',')?;
+        out[i] = (l.trim().parse().ok()?, r.trim().parse().ok()?);
+    }
+    Some(out)
+}
+
 /// "-12,1,0,0,0,2,2,2,4,0" -> ganhos (aceita espaço ou vírgula)
 pub fn parse_gains(s: &str) -> Option<[i8; 10]> {
     let v: Vec<i8> = s
@@ -449,6 +530,15 @@ pub fn hex(b: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gestures() {
+        assert_eq!(hex(&build_gesture(1, 1, 6, 7)), "aabbcc c0 f2 0007 07 05 00 02 01 01 06 ddeeff".replace(' ', ""));
+        assert_eq!(hex(&build_get_gestures(3)), "aabbccc0f300030300 02ddeeff".replace(' ', ""));
+        let g = [(255, 255), (1, 1), (2, 3), (6, 6)];
+        assert_eq!(parse_gestures(&gestures_string(&g)), Some(g));
+        assert_eq!(gesture_fun_parse("vol+"), Some(4));
+    }
 
     #[test]
     fn custom_eq() {
