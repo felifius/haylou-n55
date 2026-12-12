@@ -188,7 +188,21 @@ pub fn custom_eq_text(gains: &[i8; 10]) -> String {
 }
 
 pub fn build_custom_eq(gains: &[i8; 10], sn: u8) -> Vec<u8> {
-    let text = custom_eq_text(gains);
+    build_eq_text(&custom_eq_text(gains), sn)
+}
+
+/// Texto livre no formato do app (diagnóstico das opções avançadas: frequência, Q, tipo, ganho E/D).
+/// Se o texto não tiver a segunda cópia, ela é acrescentada como o app faz.
+pub fn eq_raw_text(s: &str) -> String {
+    let s = s.trim();
+    if s.contains('\n') {
+        return s.to_string();
+    }
+    let s = if s.ends_with(',') { s.to_string() } else { format!("{s},") };
+    format!("{s}\n{s}")
+}
+
+pub fn build_eq_text(text: &str, sn: u8) -> Vec<u8> {
     let b = text.as_bytes();
     let mut body = vec![(b.len() >> 8) as u8, b.len() as u8, 0x01];
     body.extend_from_slice(b);

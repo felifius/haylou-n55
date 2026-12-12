@@ -2,6 +2,7 @@
 //! Uma única janela sem borda que muda de papel: escondida, popup ou painel.
 use crate::device::{self, Device};
 use crate::protocol::{self as p, Anc};
+use crate::eq;
 use crate::sys;
 use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, Vec2};
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
@@ -15,8 +16,7 @@ use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIc
 const POPUP: Vec2 = Vec2::new(360.0, 214.0);
 const PANEL: Vec2 = Vec2::new(340.0, 500.0);
 const PANEL_MORE: Vec2 = Vec2::new(340.0, 560.0);
-/// altura extra quando as barras do EQ personalizado aparecem
-const EQ_EXTRA: f32 = 190.0;
+const EQ_WIN: Vec2 = Vec2::new(340.0, 660.0);
 // cores da Xbox Game Bar (tema escuro do Windows 11)
 const BG: Color32 = Color32::from_rgb(0x20, 0x20, 0x20);
 const BORDER: Color32 = Color32::from_rgb(0x3A, 0x3A, 0x3A);
@@ -112,6 +112,13 @@ fn start_ble(_sh: Arc<Mutex<Shared>>, _ctx: egui::Context) -> Option<Box<dyn std
     None
 }
 
+/// Perfil sendo criado (idx None) ou editado.
+struct EqEdit {
+    idx: Option<usize>,
+    name: String,
+    gains: [i8; 10],
+}
+
 enum UiEvent {
     TogglePanel,
     ShowPanel,
@@ -133,9 +140,12 @@ pub struct App {
     alert: Option<(String, Color32)>,
     battery_warned: u8,
     more_open: bool,
-    /// barras do EQ personalizado (guardadas no config.txt, o fone não devolve os valores)
-    eq_gains: [i8; 10],
-    eq_open: bool,
+    /// janela do equalizador (perfis do fone + perfis do PC)
+    eq_win: bool,
+    eq_pos: egui::Pos2,
+    profiles: Vec<eq::Profile>,
+    eq_active: Option<String>,
+    eq_edit: Option<EqEdit>,
     was_focused: bool,
     shown_at: Instant,
     hotkey_label: String,
@@ -414,8 +424,11 @@ impl App {
             alert: None,
             battery_warned: 0,
             more_open: false,
-            eq_gains: sys::config_get("eq_custom").and_then(|v| p::parse_gains(&v)).unwrap_or([0; 10]),
-            eq_open: false,
+            eq_win: false,
+            eq_pos: egui::pos2(100.0, 100.0),
+            profiles: eq::load(),
+            eq_active: eq::active(),
+            eq_edit: None,
             was_focused: false,
             shown_at: Instant::now(),
             hotkey_label,
@@ -530,8 +543,13 @@ impl eframe::App for App {
                 if m == "more" {
                     self.more_open = true;
                 }
-                if m == "eq" {
-                    self.eq_gains = [-12, 1, 0, 0, 0, 2, 2, 2, 4, 0];
+                if m.starts_with("eq") {
+                    self.eq_win = true;
+                    self.eq_pos = egui::pos2(1920.0 - 340.0 * 2.0 - 40.0, 80.0);
+                    self.eq_active = Some("Jogos".into());
+                }
+                if m == "eqedit" {
+                    self.eq_edit = Some(EqEdit { idx: Some(1), name: "Jogos".into(), gains: [-4, -3, -2, -1, 0, 1, 3, 5, 4, 2] });
                 }
                 if m == "popup" {
                     self.alert = Some(("Bateria baixa: 18%".into(), YELLOW));
@@ -609,6 +627,10 @@ impl eframe::App for App {
                 _ => self.panel_ui(ui, &st, err),
             }
         });
+        if self.eq_win && self.mode == Mode::Panel {
+            let ctx = ui.ctx().clone();
+            self.eq_window(&ctx, &st);
+        }
     }
 }
 
@@ -618,7 +640,7 @@ fn demo_state() -> Option<device::State> {
     st.fastpair = Some(p::Battery { single: None, left: Some(80), right: Some(76), case: Some(30), charging: [false, true, false] });
     st.values.insert(p::ORD_ANC, 2);
     st.values.insert(p::ORD_GAME, 1);
-    let eq = if std::env::var("HAYLOU_DEMO").as_deref() == Ok("eq") { p::EQ_CUSTOM_READ } else { 0 };
+    let eq = if std::env::var("HAYLOU_DEMO").is_ok_and(|m| m.starts_with("eq")) { p::EQ_CUSTOM_READ } else { 0 };
     st.values.insert(p::ORD_EQ, eq);
     st.values.insert(p::ORD_WEAR, 1);
     st.values.insert(p::ORD_AUTOPLAY, 1);
@@ -777,6 +799,37 @@ fn tile(ui: &mut egui::Ui, text: &str, on: bool, w: f32, h: f32) -> bool {
     resp.clicked()
 }
 
+/// As 10 barras (31 Hz .. 16 kHz, -12 a +12). Devolve true ao soltar uma barra (hora de enviar).
+fn gain_sliders(ui: &mut egui::Ui, gains: &mut [i8; 10], enabled: bool) -> bool {
+    let col = (ui.available_width() - 8.0) / 10.0;
+    let mut send = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.spacing_mut().slider_width = 120.0;
+        for i in 0..10 {
+            ui.allocate_ui_with_layout(Vec2::new(col, 168.0), egui::Layout::top_down(egui::Align::Center), |ui| {
+                ui.label(RichText::new(format!("{:+}", gains[i]).replace("+0", "0")).size(11.0));
+                let mut v = gains[i] as i32;
+                let r = ui.add_enabled(
+                    enabled,
+                    egui::Slider::new(&mut v, p::EQ_MIN as i32..=p::EQ_MAX as i32).vertical().show_value(false).step_by(1.0),
+                );
+                if v as i8 != gains[i] {
+                    gains[i] = v as i8;
+                    if !r.dragged() {
+                        send = true;
+                    }
+                }
+                if r.drag_stopped() {
+                    send = true;
+                }
+                ui.label(RichText::new(p::EQ_BAND_LABELS[i]).color(DIM).size(10.0));
+            });
+        }
+    });
+    send
+}
+
 /// Linha clicável com seta, como "Gerenciar todos os dispositivos  >".
 fn row_link(ui: &mut egui::Ui, text: &str) -> bool {
     let w = ui.available_width() - 8.0;
@@ -838,58 +891,191 @@ impl App {
     }
 
     fn panel_size(&self) -> Vec2 {
-        let base = if self.more_open { PANEL_MORE } else { PANEL };
-        if self.eq_open { base + Vec2::new(0.0, EQ_EXTRA) } else { base }
+        if self.more_open { PANEL_MORE } else { PANEL }
     }
 
-    fn send_custom_eq(&mut self) {
-        sys::config_set("eq_custom", &p::gains_string(&self.eq_gains));
+    fn send_gains(&mut self, g: [i8; 10]) {
+        sys::config_set("eq_custom", &p::gains_string(&g));
         self.pending = Some((p::ORD_EQ, p::EQ_CUSTOM_READ, Instant::now()));
-        self.tx.send(Cmd::CustomEq(self.eq_gains)).ok();
+        self.tx.send(Cmd::CustomEq(g)).ok();
     }
 
-    /// As 10 barras do EQ personalizado, como no app do celular (31 Hz .. 16 kHz, -12 a +12).
-    /// Envia ao soltar a barra, para não mandar um comando a cada pixel.
-    fn custom_eq_ui(&mut self, ui: &mut egui::Ui) {
-        let w = ui.available_width() - 8.0;
-        let col = w / 10.0;
-        let mut send = false;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.spacing_mut().slider_width = 120.0;
-            for i in 0..10 {
-                ui.allocate_ui_with_layout(Vec2::new(col, 168.0), egui::Layout::top_down(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(format!("{:+}", self.eq_gains[i]).replace("+0", "0")).size(11.0));
-                    let mut v = self.eq_gains[i] as i32;
-                    let r = ui.add(
-                        egui::Slider::new(&mut v, p::EQ_MIN as i32..=p::EQ_MAX as i32)
-                            .vertical()
-                            .show_value(false)
-                            .step_by(1.0),
-                    );
-                    if v as i8 != self.eq_gains[i] {
-                        self.eq_gains[i] = v as i8;
-                        if !r.dragged() {
-                            send = true; // clique ou teclado
-                        }
-                    }
-                    if r.drag_stopped() {
-                        send = true;
-                    }
-                    ui.label(RichText::new(p::EQ_BAND_LABELS[i]).color(DIM).size(10.0));
-                });
+    fn apply_profile(&mut self, i: usize) {
+        let pr = self.profiles[i].clone();
+        eq::set_active(&pr.name);
+        self.eq_active = Some(pr.name);
+        self.send_gains(pr.gains);
+    }
+
+    /// Janela própria do equalizador, ao lado do painel.
+    fn eq_window(&mut self, ctx: &egui::Context, st: &device::State) {
+        let builder = egui::ViewportBuilder::default()
+            .with_title("Equalizador")
+            .with_inner_size(EQ_WIN)
+            .with_position(self.eq_pos)
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_resizable(false)
+            .with_taskbar(false);
+        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("eq"), builder, |ui, _class| {
+            if ui.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
+                self.eq_win = false;
+                self.eq_edit = None;
             }
+            let frame = egui::Frame::new()
+                .fill(BG)
+                .stroke(Stroke::new(1.0, BORDER))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin { left: 14, right: 6, top: 4, bottom: 12 });
+            frame.show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                self.eq_ui(ui, st);
+            });
         });
-        ui.horizontal(|ui| {
-            if ui.small_button("Zerar").clicked() {
-                self.eq_gains = [0; 10];
-                send = true;
-            }
-            ui.label(RichText::new("dB por faixa (Hz)").color(DIM).size(11.0));
-        });
-        if send {
-            self.send_custom_eq();
+    }
+
+    fn eq_ui(&mut self, ui: &mut egui::Ui, st: &device::State) {
+        // barra de título própria
+        let w = ui.available_width();
+        let (rect, drag) = ui.allocate_exact_size(Vec2::new(w, 34.0), egui::Sense::click_and_drag());
+        if drag.drag_started() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
+        let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        bar.label(RichText::new("Equalizador").size(14.0));
+        bar.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if title_button(ui, IC_CLOSE, 10.0, TEXT, "Fechar") {
+                self.eq_win = false;
+                self.eq_edit = None;
+            }
+        });
+
+        let cur_eq = st.values.get(&p::ORD_EQ).copied();
+        let custom = cur_eq == Some(p::EQ_CUSTOM_READ);
+        let cols = 3.0;
+        let tw = (ui.available_width() - 8.0 - 6.0 * (cols - 1.0)) / cols;
+
+        section(ui, "Do fone");
+        let mut pick: Option<(u8, u8)> = None;
+        egui::Grid::new("eq_presets").num_columns(3).spacing([6.0, 6.0]).show(ui, |ui| {
+            for (i, (name, wv, r)) in p::EQ_PRESETS.iter().enumerate() {
+                if tile(ui, name, cur_eq == Some(*r), tw, 40.0) {
+                    pick = Some((*wv, *r));
+                }
+                if i % 3 == 2 {
+                    ui.end_row();
+                }
+            }
+        });
+        if let Some((wv, r)) = pick {
+            self.eq_edit = None;
+            self.set(p::ATTR_EQ, wv, p::ORD_EQ, r);
+        }
+
+        ui.add_space(4.0);
+        section(ui, "Meus perfis");
+        let mut apply: Option<usize> = None;
+        let mut new = false;
+        let editing = self.eq_edit.is_some();
+        egui::Grid::new("eq_mine").num_columns(3).spacing([6.0, 6.0]).show(ui, |ui| {
+            let n = self.profiles.len();
+            for i in 0..=n {
+                if i < n {
+                    let on = custom && self.eq_active.as_deref() == Some(self.profiles[i].name.as_str());
+                    if tile(ui, &self.profiles[i].name, on, tw, 40.0) && !editing {
+                        apply = Some(i);
+                    }
+                } else if tile(ui, "+", false, tw, 40.0) && !editing {
+                    new = true;
+                }
+                if i % 3 == 2 {
+                    ui.end_row();
+                }
+            }
+        });
+        if let Some(i) = apply {
+            self.apply_profile(i);
+        }
+        if new {
+            let base = self.active_index().map(|i| self.profiles[i].gains).unwrap_or([0; 10]);
+            self.eq_edit = Some(EqEdit { idx: None, name: eq::new_name(&self.profiles), gains: base });
+        }
+
+        ui.add_space(8.0);
+        separator(ui);
+        if let Some(mut ed) = self.eq_edit.take() {
+            ui.label(RichText::new(if ed.idx.is_some() { "Editar perfil" } else { "Novo perfil" }).color(DIM).size(12.0));
+            ui.add(egui::TextEdit::singleline(&mut ed.name).desired_width(ui.available_width() - 8.0).char_limit(20));
+            ui.add_space(4.0);
+            if gain_sliders(ui, &mut ed.gains, true) {
+                self.send_gains(ed.gains); // ouve na hora
+            }
+            let mut done = false;
+            ui.horizontal(|ui| {
+                if let Some(i) = ed.idx {
+                    if ui.button(RichText::new("Excluir").color(RED)).clicked() {
+                        self.profiles.remove(i);
+                        eq::save(&self.profiles);
+                        done = true;
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(8.0);
+                    if ui.add(egui::Button::new(RichText::new("Salvar").color(ON_ACCENT)).fill(ACCENT)).clicked() {
+                        let mut name = eq::clean_name(&ed.name);
+                        let clash = self.profiles.iter().enumerate().any(|(j, x)| x.name == name && Some(j) != ed.idx);
+                        if clash {
+                            name = format!("{name} 2");
+                        }
+                        let pr = eq::Profile { name: name.clone(), gains: ed.gains };
+                        match ed.idx {
+                            Some(i) => self.profiles[i] = pr,
+                            None => self.profiles.push(pr),
+                        }
+                        eq::save(&self.profiles);
+                        eq::set_active(&name);
+                        self.eq_active = Some(name);
+                        self.send_gains(ed.gains);
+                        done = true;
+                    }
+                    if ui.button("Cancelar").clicked() {
+                        // volta o som para o perfil ativo
+                        if let Some(i) = self.active_index() {
+                            self.apply_profile(i);
+                        }
+                        done = true;
+                    }
+                    if ui.button("Zerar").clicked() {
+                        ed.gains = [0; 10];
+                        self.send_gains(ed.gains);
+                    }
+                });
+            });
+            if !done {
+                self.eq_edit = Some(ed);
+            }
+        } else if let (true, Some(i)) = (custom, self.active_index()) {
+            let mut g = self.profiles[i].gains;
+            ui.horizontal(|ui| {
+                ui.label(sb(self.profiles[i].name.clone(), 14.0));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(8.0);
+                    if ui.button("Editar").clicked() {
+                        self.eq_edit = Some(EqEdit { idx: Some(i), name: self.profiles[i].name.clone(), gains: self.profiles[i].gains });
+                    }
+                });
+            });
+            gain_sliders(ui, &mut g, false);
+        } else if custom {
+            ui.label(RichText::new("O fone está com um EQ personalizado feito no celular. Escolha ou crie um perfil aqui.").color(DIM).size(12.0));
+        } else {
+            ui.label(RichText::new("Os padrões do fone têm a curva definida pelo próprio fone. Para ajustar barra por barra, crie um perfil com o +.").color(DIM).size(12.0));
+        }
+    }
+
+    fn active_index(&self) -> Option<usize> {
+        let a = self.eq_active.as_deref()?;
+        self.profiles.iter().position(|x| x.name == a)
     }
 
     /// "Mais opções": recursos que o fone informa, automações do PC e "sobre".
@@ -1032,36 +1218,17 @@ impl App {
         section(ui, "Equalizador");
         let cur_eq = st.values.get(&p::ORD_EQ).copied();
         let label = cur_eq.map(|v| p::eq_name(v)).unwrap_or("—");
-        let mut pick: Option<(u8, u8)> = None;
-        let mut pick_custom = false;
-        egui::ComboBox::from_id_salt("eq")
-            .width(ui.available_width() - 8.0)
-            .height(260.0)
-            .selected_text(RichText::new(label).size(14.0))
-            .show_ui(ui, |ui| {
-                for (name, wv, r) in p::EQ_PRESETS {
-                    if ui.selectable_label(cur_eq == Some(r), RichText::new(name).size(14.0)).clicked() {
-                        pick = Some((wv, r));
-                    }
-                }
-                if ui.selectable_label(cur_eq == Some(p::EQ_CUSTOM_READ), RichText::new("Personalizado").size(14.0)).clicked() {
-                    pick_custom = true;
-                }
-            });
-        if let Some((wv, r)) = pick {
-            self.set(p::ATTR_EQ, wv, p::ORD_EQ, r);
-        }
-        if pick_custom {
-            self.send_custom_eq();
-        }
-        let want = cur_eq == Some(p::EQ_CUSTOM_READ);
-        if want != self.eq_open {
-            self.eq_open = want;
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(self.panel_size()));
-        }
-        if self.eq_open {
-            ui.add_space(6.0);
-            self.custom_eq_ui(ui);
+        let label = if cur_eq == Some(p::EQ_CUSTOM_READ) {
+            self.eq_active.clone().filter(|_| self.active_index().is_some()).unwrap_or_else(|| "Personalizado".into())
+        } else {
+            label.to_string()
+        };
+        if row_link(ui, &label) {
+            self.eq_win = !self.eq_win;
+            if self.eq_win {
+                let r = ui.ctx().input(|i| i.viewport().outer_rect).unwrap_or(egui::Rect::from_min_size(egui::pos2(600.0, 80.0), PANEL));
+                self.eq_pos = egui::pos2((r.left() - EQ_WIN.x - 8.0).max(0.0), r.top());
+            }
         }
         ui.add_space(6.0);
         separator(ui);

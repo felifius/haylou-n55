@@ -16,6 +16,7 @@ Comandos:
   eq <padrão|pop|grave|rock|suave|clássico>
   eq-custom <10 ganhos>      EQ personalizado, de -12 a 12, das barras 31 Hz .. 16 kHz
                              ex.: eq-custom -12 1 0 0 0 2 2 2 4 0
+  eq-raw \"<texto>\"            diagnóstico: manda o texto do EQ como o app (ganhoE,ganhoD,N,tipo,ganho,freq,Q,...)
   watch [segundos]           mostra mudanças feitas no celular ou nos toques
   fastpair [segundos]        diagnóstico do canal da bateria esquerdo/direito/estojo
   scan                       diagnóstico: pergunta ao fone cada informação do protocolo HOP
@@ -166,6 +167,15 @@ pub fn run(args: Vec<String>) -> i32 {
                     Some(v) => println!("Atenção: o fone reporta EQ {} ({v}), não Personalizado.", p::eq_name(v)),
                     None => println!("Sem resposta do fone sobre o EQ."),
                 }
+            }
+            "eq-raw" => {
+                let txt = p::eq_raw_text(&args[1..].join(" "));
+                println!("Enviado ({} bytes): {}", txt.len(), txt.lines().next().unwrap_or(""));
+                d.send_eq_text(&txt)?;
+                std::thread::sleep(Duration::from_millis(800));
+                d.refresh_wait(Duration::from_secs(3))?;
+                let got = d.state().values.get(&p::ORD_EQ).copied();
+                println!("EQ agora: {}", got.map(|v| p::eq_name(v).to_string()).unwrap_or("sem resposta".into()));
             }
             "watch" => {
                 let secs: u64 = arg1.parse().unwrap_or(180);

@@ -219,6 +219,12 @@ impl Device {
         self.sock.send_all(&p::build_custom_eq(gains, self.next_sn()))
     }
 
+    /// Diagnóstico: manda o texto do EQ como está (veja protocol::eq_raw_text).
+    pub fn send_eq_text(&self, text: &str) -> io::Result<()> {
+        log(&format!("EQ texto: {text:?}"));
+        self.sock.send_all(&p::build_eq_text(text, self.next_sn()))
+    }
+
     pub fn set(&self, attr: u8, value: u8) -> io::Result<()> {
         self.sock.send_all(&p::build_set(attr, value, self.next_sn()))
     }
