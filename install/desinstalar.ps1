@@ -18,7 +18,7 @@ $pfn = (Get-AppxPackage $pkgName).PackageFamilyName
 Get-AppxPackage $pkgName | Remove-AppxPackage -ErrorAction SilentlyContinue
 
 Write-Host "4/5 Removendo o certificado do widget e a liberacao de rede local (vai pedir permissao de administrador)"
-$admin = "Get-ChildItem Cert:\LocalMachine\TrustedPeople | Where-Object { `$_.Subject -eq 'CN=HaylouN55Dev' } | Remove-Item"
+$admin = "Get-ChildItem Cert:\LocalMachine\TrustedPeople, Cert:\LocalMachine\Root, Cert:\LocalMachine\TrustedPublisher | Where-Object { `$_.Subject -eq 'CN=HaylouN55Dev' } | Remove-Item"
 if ($pfn) { $admin += "; CheckNetIsolation.exe LoopbackExempt -d -n=$pfn" }
 Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList "-NoProfile", "-Command", $admin
 

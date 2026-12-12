@@ -26,6 +26,12 @@ $cer = Join-Path $here "widget\HaylouN55Dev.cer"
 $admin = @"
 Import-Certificate -FilePath '$cer' -CertStoreLocation Cert:\LocalMachine\TrustedPeople | Out-Null
 "@
+# .exe assinado com o certificado do próprio usuário (assinatura.cer): o Windows passa a reconhecer a assinatura
+$sig = Join-Path $here "assinatura.cer"
+if (Test-Path $sig) {
+    $admin += "; Import-Certificate -FilePath '$sig' -CertStoreLocation Cert:\LocalMachine\Root | Out-Null"
+    $admin += "; Import-Certificate -FilePath '$sig' -CertStoreLocation Cert:\LocalMachine\TrustedPublisher | Out-Null"
+}
 Start-Process powershell -Verb RunAs -Wait -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", $admin
 
 # 3) widget
