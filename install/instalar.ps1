@@ -7,6 +7,7 @@ $pkgName = "HaylouN55.GameBarWidget"
 Write-Host "== Haylou N55 ==" -ForegroundColor Cyan
 Write-Host "Este instalador vai:"
 Write-Host " - copiar o app para $dest e coloca-lo para iniciar com o Windows"
+Write-Host " - tirar a marca de arquivo baixado da copia instalada e criar o atalho Haylou N55 no Menu Iniciar"
 Write-Host " - registrar o link haylou-n55: (usado pelo widget para abrir o app)"
 Write-Host " - instalar o widget da Game Bar e confiar no certificado dele (pede administrador)"
 Write-Host " - liberar o widget a falar com o app em 127.0.0.1 (pede administrador)"
@@ -19,6 +20,13 @@ Get-Process haylou-n55 -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 500
 New-Item -ItemType Directory -Force $dest | Out-Null
 Copy-Item (Join-Path $here "haylou-n55.exe"), (Join-Path $here "n55.exe"), (Join-Path $here "desinstalar.bat"), (Join-Path $here "desinstalar.ps1") $dest -Force
+# o zip vem da internet e o Windows marca cada arquivo; sem tirar a marca ele pergunta "deseja executar?" toda vez
+Get-ChildItem $dest -File | Unblock-File
+# atalho no Menu Iniciar: abre sempre a copia instalada
+$lnk = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path ([Environment]::GetFolderPath("Programs")) "Haylou N55.lnk"))
+$lnk.TargetPath = Join-Path $dest "haylou-n55.exe"
+$lnk.WorkingDirectory = $dest
+$lnk.Save()
 
 # 2) certificado + liberação de rede local (precisa de administrador, abre uma janela pedindo permissão)
 Write-Host "2/4 Confiando no certificado do widget (vai pedir permissão de administrador)"
@@ -64,5 +72,6 @@ Start-Process (Join-Path $dest "haylou-n55.exe") -ArgumentList "--background"
 Write-Host ""
 Write-Host "Pronto!" -ForegroundColor Green
 Write-Host " - O icone do fone fica no canto direito da barra de tarefas (talvez na setinha ^)."
+Write-Host " - Para abrir o painel: clique no icone ou procure Haylou N55 no Menu Iniciar."
 Write-Host " - Ao conectar o fone aparece um popup no canto."
 Write-Host " - Aperte Win+G, abra o menu Widgets e escolha 'Haylou N55'. Clique no alfinete para fixar."

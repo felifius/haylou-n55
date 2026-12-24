@@ -65,6 +65,21 @@ pub fn set_active(name: &str) {
     sys::config_set("eq_active", name);
 }
 
+/// `name`, ou `name 2`, `name 3`... se outro perfil (fora o `skip`) já usa. Sempre até 20 letras.
+pub fn free_name(list: &[Profile], name: &str, skip: Option<usize>) -> String {
+    let used = |n: &str| list.iter().enumerate().any(|(j, x)| x.name == n && Some(j) != skip);
+    if !used(name) {
+        return name.into();
+    }
+    (2..)
+        .map(|i| {
+            let end = format!(" {i}");
+            name.chars().take(20 - end.len()).collect::<String>().trim_end().to_string() + &end
+        })
+        .find(|n| !used(n))
+        .unwrap()
+}
+
 /// Nome livre para um perfil novo: "Perfil 1", "Perfil 2"...
 pub fn new_name(list: &[Profile]) -> String {
     (1..).map(|i| format!("Perfil {i}")).find(|n| !list.iter().any(|x| &x.name == n)).unwrap()
@@ -85,5 +100,13 @@ mod tests {
         assert_eq!(back[0].gains, l[0].gains);
         assert_eq!(back.len(), 2);
         assert_eq!(new_name(&back), "Perfil 1");
+    }
+    #[test]
+    fn nome_repetido() {
+        let p = |n: &str| Profile { name: n.into(), gains: [0; 10] };
+        let l = vec![p("Jogos"), p("Jogos 2"), p("Madrugada sem acorda")];
+        assert_eq!(free_name(&l, "Jogos", None), "Jogos 3");
+        assert_eq!(free_name(&l, "Jogos", Some(0)), "Jogos");
+        assert_eq!(free_name(&l, "Madrugada sem acorda", None), "Madrugada sem acor 2");
     }
 }

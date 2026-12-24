@@ -24,6 +24,7 @@ Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList "-N
 
 Write-Host "5/5 Apagando os arquivos do app"
 Remove-Item $dest -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item (Join-Path ([Environment]::GetFolderPath("Programs")) "Haylou N55.lnk") -ErrorAction SilentlyContinue
 
 $cfg = Join-Path $env:APPDATA "haylou-n55"
 if (Test-Path $cfg) {

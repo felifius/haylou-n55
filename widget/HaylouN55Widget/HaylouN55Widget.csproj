@@ -54,6 +54,7 @@
       <DependentUpon>Widget.xaml</DependentUpon>
     </Compile>
     <Compile Include="Bridge.cs" />
+    <Compile Include="Bud.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
   </ItemGroup>
   <ItemGroup>

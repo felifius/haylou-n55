@@ -5,9 +5,11 @@ using Microsoft.Gaming.XboxGameBar;
 using Windows.Data.Json;
 using Windows.UI;
 using Windows.UI.Core;
+using Windows.UI.ViewManagement;
 using Windows.UI.Xaml;
 using Windows.UI.Xaml.Controls;
 using Windows.UI.Xaml.Media;
+using Windows.UI.Xaml.Media.Animation;
 using Windows.UI.Xaml.Navigation;
 
 namespace HaylouN55Widget
@@ -22,17 +24,19 @@ namespace HaylouN55Widget
         bool busy, updating;
         DateTime holdUntil = DateTime.MinValue; // depois de um clique, espera o fone confirmar
 
-        static readonly SolidColorBrush Accent = new SolidColorBrush(Color.FromArgb(255, 0x4C, 0xC2, 0xFF));
-        static readonly SolidColorBrush OnAccent = new SolidColorBrush(Color.FromArgb(255, 0x00, 0x00, 0x00));
-        static readonly SolidColorBrush Card = new SolidColorBrush(Color.FromArgb(255, 0x2D, 0x2D, 0x2D));
-        static readonly SolidColorBrush Text = new SolidColorBrush(Color.FromArgb(255, 0xF3, 0xF3, 0xF3));
-        static readonly SolidColorBrush Yellow = new SolidColorBrush(Color.FromArgb(255, 0xFC, 0xE1, 0x00));
-        static readonly SolidColorBrush Red = new SolidColorBrush(Color.FromArgb(255, 0xFF, 0x99, 0xA4));
-        static readonly SolidColorBrush Grey = new SolidColorBrush(Color.FromArgb(255, 0x9E, 0x9E, 0x9E));
+        static SolidColorBrush Rgb(byte r, byte g, byte b) => new SolidColorBrush(Color.FromArgb(255, r, g, b));
+        readonly SolidColorBrush outside = Rgb(0x00, 0x78, 0xD4), card = Rgb(0x2E, 0x2E, 0x2E), cardLine = Rgb(0x4A, 0x4A, 0x4A);
+        readonly SolidColorBrush white = Rgb(0xFF, 0xFF, 0xFF), dark = Rgb(0x14, 0x14, 0x14);
+        readonly SolidColorBrush low = Rgb(0xFF, 0xD4, 0x3B), veryLow = Rgb(0xFF, 0x9D, 0x94);
+
+        readonly Bud budL = new Bud(false), budR = new Bud(true);
+        double door = -1; // parte de cada lado ocupada pelo som de fora (0 a 1); -1 = ainda não desenhou
 
         public Widget()
         {
             InitializeComponent();
+            BudL.Child = budL.View;
+            BudR.Child = budR.View;
             timer.Tick += async (s, e) => await Refresh();
         }
 
@@ -76,7 +80,7 @@ namespace HaylouN55Widget
         {
             if (st == null)
             {
-                Block("App Haylou N55 fechado", "O widget conversa com o fone pelo haylou-n55.exe, que fica no canto da barra de tarefas.", true);
+                Block("App Haylou N55 fechado", "O widget conversa com o fone pelo app que fica no canto da barra de tarefas.", true);
                 Diag.Text = Bridge.LastError;
                 return;
             }
@@ -93,11 +97,13 @@ namespace HaylouN55Widget
 
             int? l = Num(st, "left"), r = Num(st, "right"), c = Num(st, "case"), single = Num(st, "single");
             bool split = l != null || r != null || c != null;
-            LabelL.Text = split ? "Esquerdo" : "Fones";
-            ColR.Visibility = ColC.Visibility = split ? Visibility.Visible : Visibility.Collapsed;
-            SetBat(BatL, BarL, split ? l : single);
-            SetBat(BatR, BarR, r);
-            SetBat(BatC, BarC, c);
+            TextL.Visibility = TextR.Visibility = split ? Visibility.Visible : Visibility.Collapsed;
+            budL.Level((split ? l : single) ?? 0);
+            budR.Level((split ? r : single) ?? 0);
+            SetBat(BatL, PillL, ChgL, l);
+            SetBat(BatR, PillR, ChgR, r);
+            LabelC.Text = split ? "Estojo" : "Fones";
+            BatC.Text = Percent(split ? c : single);
             bool[] chg = { false, false, false };
             if (st.ContainsKey("charging") && st.GetNamedValue("charging").ValueType == JsonValueType.Array)
             {
@@ -108,16 +114,12 @@ namespace HaylouN55Widget
             ChgL.Visibility = split && chg[0] ? Visibility.Visible : Visibility.Collapsed;
             ChgR.Visibility = chg[1] ? Visibility.Visible : Visibility.Collapsed;
             ChgC.Visibility = chg[2] ? Visibility.Visible : Visibility.Collapsed;
-            string ancName = AncName(Num(st, "anc"));
-            string eqName = st.ContainsKey("eq_name") && st.GetNamedValue("eq_name").ValueType == JsonValueType.String
-                ? st.GetNamedString("eq_name") : "—";
-            StatusText.Text = "Conectado  ·  Ruído: " + ancName + "  ·  EQ: " + eqName;
-
             if (DateTime.Now < holdUntil) return; // não pisca o botão antigo enquanto o fone confirma
 
             int? anc = Num(st, "anc");
             foreach (var b in new[] { AncOn, AncAdaptive, AncTransp, AncOff })
                 Paint(b, anc != null && b.Tag.ToString() == anc.Value.ToString());
+            Outside(anc);
 
             updating = true;
             Game.IsOn = Num(st, "game") == 1;
@@ -129,29 +131,70 @@ namespace HaylouN55Widget
             updating = false;
         }
 
-        static string AncName(int? v)
+        static string Percent(int? v) => v == null ? "—" : v.Value + "%";
+
+        // em 20% ou menos ganha cor e fundo escuro, para ler também por cima do azul
+        void SetBat(TextBlock t, Border pill, FontIcon bolt, int? v)
         {
-            switch (v)
+            bool isLow = v != null && v <= 20;
+            t.Text = Percent(v);
+            t.Foreground = bolt.Foreground = !isLow ? white : v <= 10 ? veryLow : low;
+            pill.Background = isLow ? dark : null;
+            pill.Padding = new Thickness(isLow ? 6 : 0, 0, isLow ? 6 : 0, 0);
+        }
+
+        void Paint(Button b, bool on)
+        {
+            b.Background = on ? outside : card;
+            b.BorderBrush = on ? white : cardLine;
+            b.Foreground = white;
+        }
+
+        /// O azul abre ou fecha conforme o modo de ruído (mesmas medidas de src/stage.rs).
+        void Outside(int? anc)
+        {
+            double to = anc == 1 || anc == 4 ? 0.10 : anc == 0 ? 0.19 : anc == 2 ? 1 : 0;
+            Varies.Visibility = anc == 4 ? Visibility.Visible : Visibility.Collapsed;
+            var back = anc == 2 ? outside : dark;
+            budL.Back(back);
+            budR.Back(back);
+            if (to == door) return;
+            bool still = door < 0 || !new UISettings().AnimationsEnabled;
+            door = to;
+            var sb = new Storyboard();
+            foreach (var t in new[] { DoorL, DoorR })
             {
-                case 0: return "Desligado";
-                case 1: return "ANC";
-                case 2: return "Transparência";
-                case 4: return "Adaptativo";
-                default: return "—";
+                var a = new DoubleAnimation
+                {
+                    To = to,
+                    Duration = TimeSpan.FromMilliseconds(still ? 0 : 280),
+                    EasingFunction = new QuarticEase { EasingMode = EasingMode.EaseInOut }
+                };
+                Storyboard.SetTarget(a, t);
+                Storyboard.SetTargetProperty(a, "ScaleX");
+                sb.Children.Add(a);
             }
+            sb.Begin();
         }
 
-        static void SetBat(TextBlock t, ProgressBar bar, int? v)
-        {
-            t.Text = v == null ? "–" : v.Value + "%";
-            bar.Value = v ?? 0;
-            bar.Foreground = v == null ? Grey : v <= 15 ? Red : v <= 35 ? Yellow : Accent;
-        }
+        void Root_SizeChanged(object sender, SizeChangedEventArgs e) => Fit();
 
-        static void Paint(Button b, bool on)
+        /// Os fones ocupam o espaço que sobra dos controles; no mínimo 92 de altura (aí o resto rola).
+        void Fit()
         {
-            b.Background = on ? Accent : Card;
-            b.Foreground = on ? OnAccent : Text;
+            double w = Root.ActualWidth, h = Root.ActualHeight;
+            if (w <= 0 || h <= 0) return;
+            Options.Measure(new Windows.Foundation.Size(w, double.PositiveInfinity));
+            Stage.Height = Math.Max(92, h - Options.DesiredSize.Height);
+            double bud = Stage.Height >= 230 && w >= 420 ? 139 : w < 320 ? 64 : 75;
+            foreach (var b in new[] { BudL, BudR })
+            {
+                b.Height = bud;
+                b.Width = bud * 78 / 128;
+            }
+            BatL.FontSize = BatR.FontSize = bud > 100 ? 30 : bud < 70 ? 18 : 22;
+            SideL.Margin = new Thickness(w * 0.11, 0, 0, 14);
+            SideR.Margin = new Thickness(0, 0, w * 0.11, 14);
         }
 
         void Block(string title, string text, bool showOpen)
@@ -160,7 +203,6 @@ namespace HaylouN55Widget
             BlockText.Text = text;
             OpenApp.Visibility = showOpen ? Visibility.Visible : Visibility.Collapsed;
             Blocker.Visibility = Visibility.Visible;
-            StatusText.Text = "";
         }
 
         async Task Send(string cmd)
@@ -176,6 +218,7 @@ namespace HaylouN55Widget
         {
             var b = (Button)sender;
             foreach (var x in new[] { AncOn, AncAdaptive, AncTransp, AncOff }) Paint(x, x == b);
+            Outside(int.Parse(b.Tag.ToString()));
             await Send("anc " + b.Tag);
         }
 

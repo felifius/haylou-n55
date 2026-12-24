@@ -13,7 +13,7 @@ App não oficial para controlar o fone Haylou N55 no Windows. Visão geral, estr
 
 - `cargo check --target x86_64-pc-windows-gnu --all-targets`: confere o código Windows (`cfg(windows)`). O hook `.claude/hooks/check-windows.sh` roda isso sozinho a cada edição de `.rs`.
 - `cargo test` no Linux precisa das bibliotecas GTK (tray-icon). Sem elas, teste só a lógica com `cargo check`.
-- Prévia do layout no Linux: `HAYLOU_DEMO=panel` ou `HAYLOU_DEMO=popup` com Xvfb.
+- Prévia do layout no Linux: `HAYLOU_DEMO=panel|popup|eq|eqedit|toques|more|busca` (e `HAYLOU_ANC=0|1|2|4`) com Xvfb em 1920x1080.
 - Python (`python/`): protótipo antigo, `pytest` em `python/tests`.
 
 ## Protocolo (confirmado no N55)
