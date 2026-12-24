@@ -1,6 +1,7 @@
 //! Ponte local para o widget da Game Bar falar com o app.
 //! Protocolo de texto: o cliente manda uma linha e recebe uma linha de JSON.
 //!   state            → estado atual
+//!   abrir            → mostra o painel
 //!   anc <0|1|2|4>    → muda o modo de ruído
 //!   game <0|1>       → modo jogo
 //!   eq <nome>        → preset de EQ (padrão, pop, grave, rock, suave, clássico)
@@ -13,6 +14,16 @@ pub const PIPE_NAME: &str = r"\\.\pipe\HaylouN55";
 pub const TCP_ADDR: &str = "127.0.0.1:47555";
 
 pub type Handler = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
+/// Manda um comando para o app que já está aberto.
+pub fn send(cmd: &str) -> std::io::Result<()> {
+    let addr = TCP_ADDR.parse().expect("endereço");
+    let mut s = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(2))?;
+    s.set_read_timeout(Some(std::time::Duration::from_secs(2)))?;
+    writeln!(s, "{cmd}")?;
+    BufReader::new(s).read_line(&mut String::new())?;
+    Ok(())
+}
 
 pub fn start(h: Handler) {
     let h2 = h.clone();

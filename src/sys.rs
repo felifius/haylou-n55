@@ -130,3 +130,21 @@ pub fn fullscreen_running() -> bool {
 pub fn fullscreen_running() -> bool {
     false
 }
+
+/// "Efeitos de animação" do Windows (Configurações > Acessibilidade). Sem resposta = ligado.
+#[cfg(windows)]
+pub fn animations_enabled() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW};
+    let mut on: i32 = 1;
+    unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &mut on as *mut i32 as *mut _, 0) };
+    on != 0
+}
+#[cfg(not(windows))]
+pub fn animations_enabled() -> bool {
+    true
+}
+
+/// Abre as configurações de Bluetooth do Windows (para parear o fone).
+pub fn open_bluetooth_settings() {
+    let _ = std::process::Command::new("explorer").arg("ms-settings:bluetooth").spawn();
+}

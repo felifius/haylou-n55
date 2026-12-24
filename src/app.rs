@@ -1,10 +1,10 @@
 //! App residente: ícone na bandeja, popup ao conectar e painel estilo Game Bar.
 //! Uma única janela sem borda que muda de papel: escondida, popup ou painel.
+//! O desenho dos fones, do som de fora e da curva fica em stage.rs.
 use crate::device::{self, Device};
 use crate::protocol::{self as p, Anc};
-use crate::eq;
-use crate::sys;
-use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, Vec2};
+use crate::{eq, stage, sys};
+use eframe::egui::{self, Align2, Color32, CornerRadius, Rect, RichText, Sense, Stroke, StrokeKind, UiBuilder, Vec2, pos2, vec2};
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -14,35 +14,47 @@ use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuIt
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 const POPUP: Vec2 = Vec2::new(360.0, 214.0);
-const PANEL: Vec2 = Vec2::new(340.0, 552.0);
-const PANEL_MORE: Vec2 = Vec2::new(340.0, 612.0);
-const EQ_WIN: Vec2 = Vec2::new(340.0, 660.0);
-const TOUCH_WIN: Vec2 = Vec2::new(340.0, 492.0);
-// cores da Xbox Game Bar (tema escuro do Windows 11)
-const BG: Color32 = Color32::from_rgb(0x20, 0x20, 0x20);
-const BORDER: Color32 = Color32::from_rgb(0x3A, 0x3A, 0x3A);
-const CARD: Color32 = Color32::from_rgb(0x2D, 0x2D, 0x2D);
-const CARD_HOVER: Color32 = Color32::from_rgb(0x38, 0x38, 0x38);
-const CARD_LINE: Color32 = Color32::from_rgb(0x3D, 0x3D, 0x3D);
-const SEP: Color32 = Color32::from_rgb(0x33, 0x33, 0x33);
-const TRACK: Color32 = Color32::from_rgb(0x3A, 0x3A, 0x3A);
-const TEXT: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
-const DIM: Color32 = Color32::from_rgb(0x9E, 0x9E, 0x9E);
-const ACCENT: Color32 = Color32::from_rgb(0x4C, 0xC2, 0xFF);
-const ON_ACCENT: Color32 = Color32::from_rgb(0x00, 0x00, 0x00);
-const YELLOW: Color32 = Color32::from_rgb(0xFC, 0xE1, 0x00);
-const RED: Color32 = Color32::from_rgb(0xFF, 0x99, 0xA4);
+const PANEL: Vec2 = Vec2::new(720.0, 540.0);
+/// alturas do painel: barra de título, palco dos fones e rodapé (o resto são os controles)
+const TITLE_H: f32 = 36.0;
+const STAGE_H: f32 = 300.0;
+const FOOT_H: f32 = 36.0;
+// cinzas do tema escuro do Windows 11; o azul (stage::OUT) só aparece como "som de fora"
+const BG: Color32 = Color32::from_rgb(0x1F, 0x1F, 0x1F);
+const BORDER: Color32 = Color32::from_rgb(0x4A, 0x4A, 0x4A);
+const CARD: Color32 = Color32::from_rgb(0x2E, 0x2E, 0x2E);
+const CARD_HOVER: Color32 = Color32::from_rgb(0x3A, 0x3A, 0x3A);
+const CARD_LINE: Color32 = Color32::from_rgb(0x4A, 0x4A, 0x4A);
+const TEXT: Color32 = Color32::WHITE;
+const DIM: Color32 = Color32::from_rgb(0xB8, 0xB8, 0xB8);
+const ON_WHITE: Color32 = Color32::from_rgb(0x11, 0x11, 0x11);
+const YELLOW: Color32 = Color32::from_rgb(0xFF, 0xD4, 0x3B);
+const RED: Color32 = Color32::from_rgb(0xFF, 0x9D, 0x94);
+/// Modos de ruído, do mais fechado ao mais aberto para o som de fora.
+const NOISE: [(Anc, &str); 4] = [
+    (Anc::On, "Corta o som de fora"),
+    (Anc::Adaptive, "Ajusta o corte sozinho"),
+    (Anc::Off, "Sem controle de ruído"),
+    (Anc::Transparency, "Abre para o som de fora"),
+];
 // glifos da fonte de ícones do Windows (Segoe Fluent Icons / MDL2), os mesmos da Game Bar
 const IC_MIN: &str = "\u{E921}";
 const IC_CLOSE: &str = "\u{E8BB}";
-const IC_CHEVRON: &str = "\u{E76C}";
-const IC_CHARGING: &str = "\u{E945}";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Mode {
     Hidden,
     Popup,
     Panel,
+}
+
+/// O que aparece embaixo dos fones no painel.
+#[derive(Clone, Copy, PartialEq)]
+enum View {
+    Home,
+    Eq,
+    Touch,
+    More,
 }
 
 enum Cmd {
@@ -55,6 +67,8 @@ enum Cmd {
 struct Shared {
     device: Option<Arc<Device>>,
     popup_request: bool,
+    /// o app foi aberto de novo (atalho do Menu Iniciar): mostrar o painel
+    show_panel: bool,
     last_error: Option<String>,
     /// bateria de 1 em 1% do anúncio BLE (Fast Pair) e quando chegou
     ble: Option<(p::Battery, Instant)>,
@@ -119,6 +133,16 @@ struct EqEdit {
     idx: Option<usize>,
     name: String,
     gains: [i8; 10],
+    /// EQ que o fone usava antes, para o Cancelar voltar o som
+    before: Option<u8>,
+    /// já mandou alguma mudança para o fone
+    sent: bool,
+}
+
+/// Escolha de EQ: preset do fone (escrito, lido) ou perfil do PC.
+enum Pick {
+    Preset(u8, u8),
+    Profile(usize),
 }
 
 enum UiEvent {
@@ -141,16 +165,14 @@ pub struct App {
     /// texto em destaque no popup (atalho, bateria baixa)
     alert: Option<(String, Color32)>,
     battery_warned: u8,
-    more_open: bool,
-    /// janela do equalizador (perfis do fone + perfis do PC)
-    eq_win: bool,
-    eq_pos: egui::Pos2,
+    view: View,
+    animate: bool,
     profiles: Vec<eq::Profile>,
     eq_active: Option<String>,
     eq_edit: Option<EqEdit>,
-    /// janela "Toques dos fones" (abas Esquerdo/Direito)
-    touch_win: bool,
-    touch_pos: egui::Pos2,
+    /// perfil excluído há pouco (posição, perfil, quando), para o Desfazer
+    deleted: Option<(usize, eq::Profile, Instant)>,
+    saved: Option<Instant>,
     touch_side: usize,
     gestures: [(u8, u8); 4],
     touch_sent: Option<Instant>,
@@ -269,6 +291,11 @@ fn start_bridge(sh: Arc<Mutex<Shared>>, tx: Sender<Cmd>, ctx: egui::Context) {
         let bad = || "{\"ok\":false,\"error\":\"comando inválido\"}".to_string();
         match cmd.as_str() {
             "" | "state" => state_json(&sh),
+            "abrir" => {
+                sh.lock().unwrap().show_panel = true;
+                ctx.request_repaint();
+                "{\"ok\":true}".to_string()
+            }
             "anc" => match arg.parse::<u8>().ok().and_then(Anc::from_value).or_else(|| Anc::parse(&arg)) {
                 Some(a) => set(p::ATTR_ANC, a as u8, p::ORD_ANC),
                 None => bad(),
@@ -332,15 +359,6 @@ fn battery_level(b: &p::Battery) -> u8 {
         Some(v) if v > 35 => 1,
         Some(v) if v > 15 => 2,
         Some(_) => 3,
-    }
-}
-
-fn pct_color(v: Option<u8>) -> Color32 {
-    match v {
-        None => DIM,
-        Some(v) if v > 35 => ACCENT,
-        Some(v) if v > 15 => YELLOW,
-        Some(_) => RED,
     }
 }
 
@@ -436,14 +454,13 @@ impl App {
             rejected: None,
             alert: None,
             battery_warned: 0,
-            more_open: false,
-            eq_win: false,
-            eq_pos: egui::pos2(100.0, 100.0),
+            view: View::Home,
+            animate: sys::animations_enabled(),
             profiles: eq::load(),
             eq_active: eq::active(),
             eq_edit: None,
-            touch_win: false,
-            touch_pos: egui::pos2(100.0, 100.0),
+            deleted: None,
+            saved: None,
             touch_side: 0,
             gestures: sys::config_get("gestures").and_then(|v| p::parse_gestures(&v)).unwrap_or(p::GESTURE_DEFAULTS),
             touch_sent: None,
@@ -488,7 +505,7 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             }
             Mode::Panel => {
-                let size = self.panel_size();
+                let size = PANEL;
                 // janela normal: não fica por cima de tudo nem some ao clicar fora
                 ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
@@ -558,20 +575,17 @@ impl eframe::App for App {
             // prévia de layout sem fone: HAYLOU_DEMO=popup|panel
             if self.applied.is_none() {
                 self.mode = if m == "popup" { Mode::Popup } else { Mode::Panel };
-                if m == "more" {
-                    self.more_open = true;
-                }
+                self.view = match m.as_str() {
+                    "more" => View::More,
+                    "toques" => View::Touch,
+                    "eq" | "eqedit" => View::Eq,
+                    _ => View::Home,
+                };
                 if m.starts_with("eq") {
-                    self.eq_win = true;
-                    self.eq_pos = egui::pos2(1920.0 - 340.0 * 2.0 - 40.0, 80.0);
                     self.eq_active = Some("Jogos".into());
                 }
-                if m == "toques" {
-                    self.touch_win = true;
-                    self.touch_pos = egui::pos2(1920.0 - 340.0 * 2.0 - 40.0, 80.0);
-                }
                 if m == "eqedit" {
-                    self.eq_edit = Some(EqEdit { idx: Some(1), name: "Jogos".into(), gains: [-4, -3, -2, -1, 0, 1, 3, 5, 4, 2] });
+                    self.eq_edit = Some(EqEdit { idx: Some(0), name: "Jogos".into(), gains: [-4, -3, 10, -1, 0, 1, 3, 5, 4, 2], before: None, sent: false });
                 }
                 if m == "popup" {
                     self.alert = Some(("Bateria baixa: 18%".into(), YELLOW));
@@ -599,6 +613,10 @@ impl eframe::App for App {
                 }
             }
         }
+        if std::mem::take(&mut self.shared.lock().unwrap().show_panel) {
+            self.mode = Mode::Panel;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus); // já aberto atrás de outra janela
+        }
         let (dev, popup_req) = {
             let mut s = self.shared.lock().unwrap();
             let r = s.popup_request;
@@ -621,8 +639,15 @@ impl eframe::App for App {
             self.mode = Mode::Hidden;
             self.alert = None;
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.mode = Mode::Hidden;
+        // Esc volta um passo: fecha a lista aberta (o egui cuida), cancela a edição, volta ao início, esconde
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !egui::Popup::is_any_open(ctx) {
+            if self.mode == Mode::Panel && self.eq_edit.is_some() {
+                self.cancel_edit();
+            } else if self.mode == Mode::Panel && self.view != View::Home {
+                self.view = View::Home;
+            } else {
+                self.mode = Mode::Hidden;
+            }
         }
         self.apply_mode(ctx);
         if self.mode == Mode::Popup {
@@ -637,34 +662,19 @@ impl eframe::App for App {
         let ble = self.shared.lock().unwrap().ble.clone();
         let st = demo_state().unwrap_or_else(|| with_ble(dev.as_ref().map(|d| d.state()).unwrap_or_default(), &ble));
         let err = self.shared.lock().unwrap().last_error.clone();
-        let frame = egui::Frame::new()
-            .fill(BG)
-            .stroke(Stroke::new(1.0, BORDER))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(egui::Margin { left: 14, right: 6, top: 4, bottom: 12 });
-        frame.show(ui, |ui| {
-            ui.set_min_size(ui.available_size());
-            match self.mode {
-                Mode::Popup => self.popup_ui(ui, &st),
-                _ => self.panel_ui(ui, &st, err),
-            }
-        });
-        if self.eq_win && self.mode == Mode::Panel {
-            let ctx = ui.ctx().clone();
-            self.eq_window(&ctx, &st);
-        }
-        if self.touch_win && self.mode == Mode::Panel {
-            let ctx = ui.ctx().clone();
-            self.touch_window(&ctx);
+        match self.mode {
+            Mode::Popup => self.popup_ui(ui, &st),
+            _ => self.panel_ui(ui, &st, err),
         }
     }
 }
 
 fn demo_state() -> Option<device::State> {
     std::env::var("HAYLOU_DEMO").ok()?;
-    let mut st = device::State { connected: true, ..Default::default() };
-    st.fastpair = Some(p::Battery { single: None, left: Some(80), right: Some(76), case: Some(30), charging: [false, true, false] });
-    st.values.insert(p::ORD_ANC, 2);
+    let mut st = device::State { connected: !std::env::var("HAYLOU_DEMO").is_ok_and(|m| m == "busca"), ..Default::default() };
+    st.fastpair = Some(p::Battery { single: None, left: Some(18), right: Some(76), case: None, charging: [false, true, false] });
+    let anc = std::env::var("HAYLOU_ANC").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    st.values.insert(p::ORD_ANC, anc);
     st.values.insert(p::ORD_GAME, 1);
     let eq = if std::env::var("HAYLOU_DEMO").is_ok_and(|m| m.starts_with("eq")) { p::EQ_CUSTOM_READ } else { 0 };
     st.values.insert(p::ORD_EQ, eq);
@@ -714,8 +724,9 @@ fn style(ctx: &egui::Context) {
     v.window_corner_radius = CornerRadius::same(6);
     v.menu_corner_radius = CornerRadius::same(6);
     v.override_text_color = Some(TEXT);
-    v.selection.bg_fill = ACCENT;
-    v.selection.stroke = Stroke::new(1.0, ON_ACCENT);
+    v.selection.bg_fill = Color32::from_rgb(0x55, 0x55, 0x55);
+    v.selection.stroke = Stroke::new(1.0, TEXT);
+    v.text_edit_bg_color = Some(stage::BG);
     let w = &mut v.widgets;
     for (st, fill) in [(&mut w.inactive, CARD), (&mut w.hovered, CARD_HOVER), (&mut w.active, CARD_HOVER), (&mut w.open, CARD_HOVER)] {
         st.bg_fill = fill;
@@ -725,7 +736,7 @@ fn style(ctx: &egui::Context) {
         st.fg_stroke = Stroke::new(1.0, TEXT);
         st.expansion = 0.0;
     }
-    w.noninteractive.bg_stroke = Stroke::new(1.0, SEP);
+    w.noninteractive.bg_stroke = Stroke::new(1.0, CARD_LINE);
     w.noninteractive.fg_stroke = Stroke::new(1.0, DIM);
     ctx.set_visuals(v);
     ctx.global_style_mut(|s| {
@@ -755,140 +766,58 @@ fn title_button(ui: &mut egui::Ui, glyph: &str, size: f32, color: Color32, tip: 
     resp.on_hover_text(tip).clicked()
 }
 
-fn separator(ui: &mut egui::Ui) {
-    ui.add_space(2.0);
-    let w = ui.available_width() - 8.0;
-    let (r, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), egui::Sense::hover());
-    ui.painter().rect_filled(r, 0.0, SEP);
-    ui.add_space(2.0);
+/// Texto numa posição fixa, sem quebrar linha.
+fn label_at(p: &egui::Painter, pos: egui::Pos2, align: Align2, text: &str, size: f32, color: Color32) {
+    p.text(pos, align, text, egui::FontId::proportional(size), color);
 }
 
-fn section(ui: &mut egui::Ui, title: &str) {
-    ui.add_space(4.0);
-    ui.label(sb(title, 14.0));
+fn focus_ring(ui: &egui::Ui, r: Rect, resp: &egui::Response) {
+    if resp.has_focus() {
+        ui.painter().rect_stroke(r.expand(1.0), 5.0, Stroke::new(2.0, TEXT), StrokeKind::Outside);
+    }
 }
 
-fn battery_block(ui: &mut egui::Ui, label: &str, v: Option<u8>, chg: bool, big: f32, w: f32) {
-    ui.vertical(|ui| {
-        ui.set_width(w);
-        ui.spacing_mut().item_spacing.y = 2.0;
-        ui.label(RichText::new(label).color(DIM).size(12.0));
-        let txt = v.map(|x| format!("{x}%")).unwrap_or("—".into());
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.label(sb(txt, big).color(if v.is_some() { TEXT } else { DIM }));
-            if chg {
-                // raio da fonte de ícones do Windows = carregando
-                ui.label(RichText::new(IC_CHARGING).size(big * 0.5).family(egui::FontFamily::Name("icons".into())).color(ACCENT))
-                    .on_hover_text("Carregando");
-            }
-        });
-        ui.add_space(4.0);
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(w - 12.0, 3.0), egui::Sense::hover());
-        ui.painter().rect_filled(rect, 1.5, TRACK);
-        if let Some(x) = v {
-            let mut r = rect;
-            r.set_width(rect.width() * x as f32 / 100.0);
-            ui.painter().rect_filled(r, 1.5, pct_color(v));
-        }
-    });
-}
-
-fn battery_row(ui: &mut egui::Ui, b: &p::Battery, big: f32) {
-    let full = ui.available_width() - 8.0;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        if b.left.is_some() || b.right.is_some() || b.case.is_some() {
-            let w = full / 3.0;
-            battery_block(ui, "Esquerdo", b.left, b.charging[0], big, w);
-            battery_block(ui, "Direito", b.right, b.charging[1], big, w);
-            battery_block(ui, "Estojo", b.case, b.charging[2], big, w);
-        } else {
-            // só o nível geral (o canal Fast Pair ainda não respondeu)
-            battery_block(ui, "Fones", b.single, false, big, full / 3.0);
-        }
-    });
-}
-
-/// Botão-ladrilho (como os botões do widget Capturar). Ligado = cor de destaque.
-fn tile(ui: &mut egui::Ui, text: &str, on: bool, w: f32, h: f32) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::click());
-    let (fill, stroke, fg) = if on {
-        (ACCENT, Stroke::NONE, ON_ACCENT)
+/// Botão retangular. Ligado = branco (o azul é só do som de fora).
+fn button(ui: &mut egui::Ui, text: &str, on: bool, size: Vec2) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let (fill, line, fg) = if on {
+        (Color32::WHITE, Color32::WHITE, ON_WHITE)
     } else if resp.hovered() {
-        (CARD_HOVER, Stroke::new(1.0, CARD_LINE), TEXT)
+        (CARD_HOVER, CARD_LINE, TEXT)
     } else {
-        (CARD, Stroke::new(1.0, CARD_LINE), TEXT)
+        (CARD, CARD_LINE, if text == "Excluir" { RED } else { TEXT })
     };
-    ui.painter().rect(rect, 4.0, fill, stroke, egui::StrokeKind::Inside);
-    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(13.0), fg);
+    ui.painter().rect(rect, 4.0, fill, Stroke::new(1.0, line), StrokeKind::Inside);
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, egui::FontId::proportional(13.0), fg);
+    focus_ring(ui, rect, &resp);
     resp.clicked()
 }
 
-/// As 10 barras (31 Hz .. 16 kHz, -12 a +12). Devolve true ao soltar uma barra (hora de enviar).
-fn gain_sliders(ui: &mut egui::Ui, gains: &mut [i8; 10], enabled: bool) -> bool {
-    let col = (ui.available_width() - 8.0) / 10.0;
-    let mut send = false;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        ui.spacing_mut().slider_width = 120.0;
-        for i in 0..10 {
-            ui.allocate_ui_with_layout(Vec2::new(col, 168.0), egui::Layout::top_down(egui::Align::Center), |ui| {
-                ui.label(RichText::new(format!("{:+}", gains[i]).replace("+0", "0")).size(11.0));
-                let mut v = gains[i] as i32;
-                let r = ui.add_enabled(
-                    enabled,
-                    egui::Slider::new(&mut v, p::EQ_MIN as i32..=p::EQ_MAX as i32).vertical().show_value(false).step_by(1.0),
-                );
-                if v as i8 != gains[i] {
-                    gains[i] = v as i8;
-                    if !r.dragged() {
-                        send = true;
-                    }
-                }
-                if r.drag_stopped() {
-                    send = true;
-                }
-                ui.label(RichText::new(p::EQ_BAND_LABELS[i]).color(DIM).size(10.0));
-            });
-        }
-    });
-    send
+/// Largura de um botão para caber o texto.
+fn text_w(ui: &egui::Ui, text: &str) -> f32 {
+    ui.painter().layout_no_wrap(text.into(), egui::FontId::proportional(13.0), TEXT).size().x + 24.0
 }
 
-/// Desenho simples de um fone (cabeça redonda + haste), espelhado para o lado direito.
-fn earbud(painter: &egui::Painter, c: egui::Pos2, right: bool) {
-    let dir = if right { 1.0 } else { -1.0 };
-    let head = c + Vec2::new(-10.0 * dir, -12.0);
-    let stem = egui::Rect::from_center_size(c + Vec2::new(4.0 * dir, 14.0), Vec2::new(14.0, 46.0));
-    painter.rect_filled(stem, 7.0, Color32::from_gray(0xE6));
-    painter.circle_filled(head, 22.0, Color32::from_gray(0xF2));
-    painter.circle_filled(head + Vec2::new(-9.0 * dir, -2.0), 9.0, Color32::from_gray(0x55));
-    // área de toque na haste
-    painter.circle_stroke(stem.center() + Vec2::new(0.0, -10.0), 9.0, Stroke::new(1.5, ACCENT));
-    painter.text(
-        c + Vec2::new(40.0 * dir, -4.0),
-        if right { egui::Align2::LEFT_CENTER } else { egui::Align2::RIGHT_CENTER },
-        "toque aqui",
-        egui::FontId::proportional(11.0),
-        ACCENT,
-    );
+fn text_button(ui: &mut egui::Ui, text: &str, on: bool) -> bool {
+    let w = text_w(ui, text);
+    button(ui, text, on, vec2(w, 32.0))
 }
 
-/// Linha clicável com seta, como "Gerenciar todos os dispositivos  >".
-fn row_link(ui: &mut egui::Ui, text: &str) -> bool {
-    let w = ui.available_width() - 8.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 40.0), egui::Sense::click());
-    ui.painter().rect_filled(rect, 4.0, if resp.hovered() { CARD_HOVER } else { CARD });
-    ui.painter().text(rect.left_center() + Vec2::new(12.0, 0.0), egui::Align2::LEFT_CENTER, text, egui::FontId::proportional(14.0), TEXT);
-    ui.painter().text(
-        rect.right_center() - Vec2::new(14.0, 0.0),
-        egui::Align2::RIGHT_CENTER,
-        IC_CHEVRON,
-        egui::FontId::new(12.0, egui::FontFamily::Name("icons".into())),
-        TEXT,
-    );
+/// Modo de ruído: nome e o que ele faz. Ligado = azul, a cor do som de fora.
+fn noise_tile(ui: &mut egui::Ui, name: &str, desc: &str, on: bool, size: Vec2) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let fill = if on { stage::OUT } else if resp.hovered() { CARD_HOVER } else { CARD };
+    ui.painter().rect(rect, 4.0, fill, Stroke::new(1.0, if on { TEXT } else { CARD_LINE }), StrokeKind::Inside);
+    let x = rect.left() + 10.0;
+    ui.painter().text(pos2(x, rect.center().y - 9.0), Align2::LEFT_CENTER, name, stage::semibold(14.0), TEXT);
+    label_at(ui.painter(), pos2(x, rect.center().y + 10.0), Align2::LEFT_CENTER, desc, 12.0, TEXT);
+    focus_ring(ui, rect, &resp);
     resp.clicked()
+}
+
+/// Lista de opções dentro de `rect`, com o layout dado.
+fn put<R>(ui: &mut egui::Ui, rect: Rect, layout: egui::Layout, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.scope_builder(UiBuilder::new().max_rect(rect).layout(layout), add).inner
 }
 
 /// Interruptor no estilo do Windows 11.
@@ -898,14 +827,28 @@ fn toggle(ui: &mut egui::Ui, on: bool) -> bool {
     let t = ui.ctx().animate_bool_responsive(resp.id, on);
     let r = rect.height() / 2.0;
     if on {
-        ui.painter().rect_filled(rect, r, ACCENT);
+        ui.painter().rect_filled(rect, r, Color32::WHITE);
     } else {
         ui.painter().rect(rect, r, Color32::TRANSPARENT, Stroke::new(1.0, DIM), egui::StrokeKind::Inside);
     }
     let x = egui::lerp((rect.left() + r)..=(rect.right() - r), t);
     let knob = if resp.hovered() { 7.0 } else { 6.0 };
-    ui.painter().circle_filled(egui::pos2(x, rect.center().y), knob, if on { ON_ACCENT } else { DIM });
+    ui.painter().circle_filled(egui::pos2(x, rect.center().y), knob, if on { ON_WHITE } else { DIM });
+    focus_ring(ui, rect, &resp);
     resp.clicked()
+}
+
+/// Título, explicação e interruptor à direita. true = clicou.
+fn switch_row(ui: &mut egui::Ui, title: &str, sub: &str, on: bool) -> bool {
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.label(RichText::new(title).size(14.0));
+            ui.label(RichText::new(sub).color(DIM).size(12.0));
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| toggle(ui, on)).inner
+    })
+    .inner
 }
 
 impl App {
@@ -915,28 +858,9 @@ impl App {
         }
         let Some(&v) = st.values.get(&ord) else { return };
         let on = v == 1;
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.label(RichText::new(title).size(14.0));
-                ui.label(RichText::new(sub).color(DIM).size(12.0));
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(10.0);
-                if toggle(ui, on) {
-                    self.set(attr, (!on) as u8, ord, (!on) as u8);
-                }
-            });
-        });
-        if let Some((r, t)) = self.rejected {
-            if r == ord && t.elapsed() < Duration::from_secs(6) {
-                ui.label(RichText::new("O fone não aceitou essa mudança").color(YELLOW).size(11.0));
-            }
+        if switch_row(ui, title, sub, on) {
+            self.set(attr, (!on) as u8, ord, (!on) as u8);
         }
-    }
-
-    fn panel_size(&self) -> Vec2 {
-        if self.more_open { PANEL_MORE } else { PANEL }
     }
 
     fn send_gains(&mut self, g: [i8; 10]) {
@@ -959,292 +883,77 @@ impl App {
         self.tx.send(Cmd::Gesture { gtype: gtype as u8, left, right }).ok();
     }
 
-    /// Janela "Toques dos fones", ao lado do painel (opção B: abas Esquerdo/Direito).
-    fn touch_window(&mut self, ctx: &egui::Context) {
-        let builder = egui::ViewportBuilder::default()
-            .with_title("Toques dos fones")
-            .with_inner_size(TOUCH_WIN)
-            .with_position(self.touch_pos)
-            .with_decorations(false)
-            .with_transparent(true)
-            .with_resizable(false)
-            .with_taskbar(false);
-        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("toques"), builder, |ui, _class| {
-            if ui.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
-                self.touch_win = false;
-            }
-            let frame = egui::Frame::new()
-                .fill(BG)
-                .stroke(Stroke::new(1.0, BORDER))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(egui::Margin { left: 14, right: 6, top: 4, bottom: 12 });
-            frame.show(ui, |ui| {
-                ui.set_min_size(ui.available_size());
-                self.touch_ui(ui);
-            });
-        });
+    fn pick_eq(&mut self, pick: Pick) {
+        self.deleted = None;
+        match pick {
+            Pick::Preset(w, r) => self.set(p::ATTR_EQ, w, p::ORD_EQ, r),
+            Pick::Profile(i) => self.apply_profile(i),
+        }
     }
 
-    fn touch_ui(&mut self, ui: &mut egui::Ui) {
-        let w = ui.available_width();
-        let (rect, drag) = ui.allocate_exact_size(Vec2::new(w, 34.0), egui::Sense::click_and_drag());
-        if drag.drag_started() {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    /// Nome do EQ em uso: o perfil do PC quando é ele que está no fone.
+    fn eq_label(&self, st: &device::State) -> String {
+        match st.values.get(&p::ORD_EQ) {
+            Some(&p::EQ_CUSTOM_READ) => self.active_index().map(|i| self.profiles[i].name.clone()).unwrap_or("Personalizado".into()),
+            Some(&v) => p::eq_name(v).into(),
+            None => "—".into(),
         }
-        let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
-        bar.label(RichText::new("Toques dos fones").size(14.0));
-        bar.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if title_button(ui, IC_CLOSE, 10.0, TEXT, "Fechar") {
-                self.touch_win = false;
-            }
-        });
-
-        // abas Esquerdo / Direito
-        ui.add_space(4.0);
-        let tw = (ui.available_width() - 8.0 - 6.0) / 2.0;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            for (i, name) in ["Esquerdo", "Direito"].iter().enumerate() {
-                if tile(ui, name, self.touch_side == i, tw, 34.0) {
-                    self.touch_side = i;
-                }
-            }
-        });
-
-        // desenho do fone do lado escolhido
-        ui.add_space(6.0);
-        let full = ui.available_width() - 8.0;
-        let (r, _) = ui.allocate_exact_size(Vec2::new(full, 92.0), egui::Sense::hover());
-        ui.painter().rect_filled(r, 4.0, CARD);
-        earbud(ui.painter(), r.center(), self.touch_side == 1);
-        ui.painter().text(
-            r.left_bottom() + Vec2::new(10.0, -8.0),
-            egui::Align2::LEFT_BOTTOM,
-            if self.touch_side == 0 { "Fone esquerdo" } else { "Fone direito" },
-            egui::FontId::proportional(11.0),
-            DIM,
-        );
-
-        ui.add_space(6.0);
-        let side = self.touch_side;
-        let mut change: Option<(usize, u8)> = None;
-        for t in 0..4 {
-            let cur = if side == 0 { self.gestures[t].0 } else { self.gestures[t].1 };
-            ui.horizontal(|ui| {
-                ui.set_height(40.0);
-                ui.label(RichText::new(p::GESTURE_TYPES[t]).size(14.0));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add_space(8.0);
-                    egui::ComboBox::from_id_salt(("toque", t, side))
-                        .width(150.0)
-                        .height(320.0)
-                        .selected_text(p::gesture_fun_name(cur))
-                        .show_ui(ui, |ui| {
-                            for (code, name) in p::GESTURE_FUNS {
-                                if ui.selectable_label(cur == code, name).clicked() && cur != code {
-                                    change = Some((t, code));
-                                }
-                            }
-                        });
-                });
-            });
-            if t < 3 {
-                separator(ui);
-            }
-        }
-        if let Some((t, code)) = change {
-            let (mut l, mut r) = self.gestures[t];
-            if side == 0 { l = code } else { r = code }
-            self.send_gesture(t, l, r);
-        }
-
-        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-            ui.horizontal(|ui| {
-                let link = ui.add(egui::Label::new(RichText::new("Restaurar padrão").color(ACCENT).size(13.0)).sense(egui::Sense::click()));
-                if link.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                if link.clicked() {
-                    for (t, (l, r)) in p::GESTURE_DEFAULTS.iter().enumerate() {
-                        self.send_gesture(t, *l, *r);
-                    }
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add_space(10.0);
-                    if self.touch_sent.is_some_and(|t| t.elapsed() < Duration::from_secs(4)) {
-                        ui.label(RichText::new("Enviado ao fone").color(DIM).size(12.0));
-                        ui.ctx().request_repaint_after(Duration::from_millis(500));
-                    }
-                });
-            });
-            separator(ui);
-        });
     }
 
-    /// Janela própria do equalizador, ao lado do painel.
-    fn eq_window(&mut self, ctx: &egui::Context, st: &device::State) {
-        let builder = egui::ViewportBuilder::default()
-            .with_title("Equalizador")
-            .with_inner_size(EQ_WIN)
-            .with_position(self.eq_pos)
-            .with_decorations(false)
-            .with_transparent(true)
-            .with_resizable(false)
-            .with_taskbar(false);
-        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("eq"), builder, |ui, _class| {
-            if ui.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
-                self.eq_win = false;
-                self.eq_edit = None;
-            }
-            let frame = egui::Frame::new()
-                .fill(BG)
-                .stroke(Stroke::new(1.0, BORDER))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(egui::Margin { left: 14, right: 6, top: 4, bottom: 12 });
-            frame.show(ui, |ui| {
-                ui.set_min_size(ui.available_size());
-                self.eq_ui(ui, st);
-            });
-        });
+    fn start_edit(&mut self, i: usize) {
+        let pr = &self.profiles[i];
+        self.eq_edit = Some(EqEdit { idx: Some(i), name: pr.name.clone(), gains: pr.gains, before: Some(p::EQ_CUSTOM_READ), sent: false });
     }
 
-    fn eq_ui(&mut self, ui: &mut egui::Ui, st: &device::State) {
-        // barra de título própria
-        let w = ui.available_width();
-        let (rect, drag) = ui.allocate_exact_size(Vec2::new(w, 34.0), egui::Sense::click_and_drag());
-        if drag.drag_started() {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    /// Descarta a edição e, se o fone já recebeu alguma mudança, volta o som de antes.
+    fn cancel_edit(&mut self) {
+        let Some(ed) = self.eq_edit.take() else { return };
+        if !ed.sent {
+            return;
         }
-        let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
-        bar.label(RichText::new("Equalizador").size(14.0));
-        bar.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if title_button(ui, IC_CLOSE, 10.0, TEXT, "Fechar") {
-                self.eq_win = false;
-                self.eq_edit = None;
-            }
-        });
-
-        let cur_eq = st.values.get(&p::ORD_EQ).copied();
-        let custom = cur_eq == Some(p::EQ_CUSTOM_READ);
-        let cols = 3.0;
-        let tw = (ui.available_width() - 8.0 - 6.0 * (cols - 1.0)) / cols;
-
-        section(ui, "Do fone");
-        let mut pick: Option<(u8, u8)> = None;
-        egui::Grid::new("eq_presets").num_columns(3).spacing([6.0, 6.0]).show(ui, |ui| {
-            for (i, (name, wv, r)) in p::EQ_PRESETS.iter().enumerate() {
-                if tile(ui, name, cur_eq == Some(*r), tw, 40.0) {
-                    pick = Some((*wv, *r));
-                }
-                if i % 3 == 2 {
-                    ui.end_row();
-                }
-            }
-        });
-        if let Some((wv, r)) = pick {
-            self.eq_edit = None;
-            self.set(p::ATTR_EQ, wv, p::ORD_EQ, r);
-        }
-
-        ui.add_space(4.0);
-        section(ui, "Meus perfis");
-        let mut apply: Option<usize> = None;
-        let mut new = false;
-        let editing = self.eq_edit.is_some();
-        egui::Grid::new("eq_mine").num_columns(3).spacing([6.0, 6.0]).show(ui, |ui| {
-            let n = self.profiles.len();
-            for i in 0..=n {
-                if i < n {
-                    let on = custom && self.eq_active.as_deref() == Some(self.profiles[i].name.as_str());
-                    if tile(ui, &self.profiles[i].name, on, tw, 40.0) && !editing {
-                        apply = Some(i);
-                    }
-                } else if tile(ui, "+", false, tw, 40.0) && !editing {
-                    new = true;
-                }
-                if i % 3 == 2 {
-                    ui.end_row();
-                }
-            }
-        });
-        if let Some(i) = apply {
+        if let Some((_, w, r)) = p::EQ_PRESETS.iter().find(|x| Some(x.2) == ed.before) {
+            self.set(p::ATTR_EQ, *w, p::ORD_EQ, *r);
+        } else if let Some(i) = self.active_index() {
             self.apply_profile(i);
         }
-        if new {
-            let base = self.active_index().map(|i| self.profiles[i].gains).unwrap_or([0; 10]);
-            self.eq_edit = Some(EqEdit { idx: None, name: eq::new_name(&self.profiles), gains: base });
-        }
+    }
 
-        ui.add_space(8.0);
-        separator(ui);
-        if let Some(mut ed) = self.eq_edit.take() {
-            ui.label(RichText::new(if ed.idx.is_some() { "Editar perfil" } else { "Novo perfil" }).color(DIM).size(12.0));
-            ui.add(egui::TextEdit::singleline(&mut ed.name).desired_width(ui.available_width() - 8.0).char_limit(20));
-            ui.add_space(4.0);
-            if gain_sliders(ui, &mut ed.gains, true) {
-                self.send_gains(ed.gains); // ouve na hora
+    fn save_edit(&mut self) {
+        let Some(ed) = self.eq_edit.take() else { return };
+        let name = eq::free_name(&self.profiles, &eq::clean_name(&ed.name), ed.idx);
+        let pr = eq::Profile { name, gains: ed.gains };
+        let i = match ed.idx {
+            Some(i) => {
+                self.profiles[i] = pr;
+                i
             }
-            let mut done = false;
-            ui.horizontal(|ui| {
-                if let Some(i) = ed.idx {
-                    if ui.button(RichText::new("Excluir").color(RED)).clicked() {
-                        self.profiles.remove(i);
-                        eq::save(&self.profiles);
-                        done = true;
-                    }
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add_space(8.0);
-                    if ui.add(egui::Button::new(RichText::new("Salvar").color(ON_ACCENT)).fill(ACCENT)).clicked() {
-                        let mut name = eq::clean_name(&ed.name);
-                        let clash = self.profiles.iter().enumerate().any(|(j, x)| x.name == name && Some(j) != ed.idx);
-                        if clash {
-                            name = format!("{name} 2");
-                        }
-                        let pr = eq::Profile { name: name.clone(), gains: ed.gains };
-                        match ed.idx {
-                            Some(i) => self.profiles[i] = pr,
-                            None => self.profiles.push(pr),
-                        }
-                        eq::save(&self.profiles);
-                        eq::set_active(&name);
-                        self.eq_active = Some(name);
-                        self.send_gains(ed.gains);
-                        done = true;
-                    }
-                    if ui.button("Cancelar").clicked() {
-                        // volta o som para o perfil ativo
-                        if let Some(i) = self.active_index() {
-                            self.apply_profile(i);
-                        }
-                        done = true;
-                    }
-                    if ui.button("Zerar").clicked() {
-                        ed.gains = [0; 10];
-                        self.send_gains(ed.gains);
-                    }
-                });
-            });
-            if !done {
-                self.eq_edit = Some(ed);
+            None => {
+                self.profiles.push(pr);
+                self.profiles.len() - 1
             }
-        } else if let (true, Some(i)) = (custom, self.active_index()) {
-            let mut g = self.profiles[i].gains;
-            ui.horizontal(|ui| {
-                ui.label(sb(self.profiles[i].name.clone(), 14.0));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add_space(8.0);
-                    if ui.button("Editar").clicked() {
-                        self.eq_edit = Some(EqEdit { idx: Some(i), name: self.profiles[i].name.clone(), gains: self.profiles[i].gains });
-                    }
-                });
-            });
-            gain_sliders(ui, &mut g, false);
-        } else if custom {
-            ui.label(RichText::new("O fone está com um EQ personalizado feito no celular. Escolha ou crie um perfil aqui.").color(DIM).size(12.0));
-        } else {
-            ui.label(RichText::new("Os padrões do fone têm a curva definida pelo próprio fone. Para ajustar barra por barra, crie um perfil com o +.").color(DIM).size(12.0));
-        }
+        };
+        eq::save(&self.profiles);
+        self.apply_profile(i);
+        self.saved = Some(Instant::now());
+    }
+
+    fn delete_profile(&mut self, i: usize) {
+        self.eq_edit = None;
+        let pr = self.profiles.remove(i);
+        eq::save(&self.profiles);
+        self.deleted = Some((i, pr, Instant::now()));
+        self.saved = None;
+        let (_, w, r) = p::EQ_PRESETS[0];
+        self.set(p::ATTR_EQ, w, p::ORD_EQ, r);
+    }
+
+    fn undo_delete(&mut self) {
+        let Some((i, mut pr, _)) = self.deleted.take() else { return };
+        pr.name = eq::free_name(&self.profiles, &pr.name, None);
+        let i = i.min(self.profiles.len());
+        self.profiles.insert(i, pr);
+        eq::save(&self.profiles);
+        self.apply_profile(i);
     }
 
     fn active_index(&self) -> Option<usize> {
@@ -1252,50 +961,23 @@ impl App {
         self.profiles.iter().position(|x| x.name == a)
     }
 
-    /// "Mais opções": recursos que o fone informa, automações do PC e "sobre".
-    fn more_ui(&mut self, ui: &mut egui::Ui, st: &device::State) {
-        let w = ui.available_width() - 8.0;
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), egui::Sense::click());
-        if resp.hovered() {
-            ui.painter().rect_filled(rect, 4.0, CARD_HOVER);
-        }
-        ui.painter().text(rect.left_center() + Vec2::new(2.0, 0.0), egui::Align2::LEFT_CENTER, "Mais opções",
-            egui::FontId::new(14.0, egui::FontFamily::Name("sb".into())), TEXT);
-        ui.painter().text(rect.right_center() - Vec2::new(10.0, 0.0), egui::Align2::RIGHT_CENTER,
-            if self.more_open { "\u{E70E}" } else { "\u{E70D}" },
-            egui::FontId::new(12.0, egui::FontFamily::Name("icons".into())), TEXT);
-        if resp.clicked() {
-            self.more_open = !self.more_open;
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(self.panel_size()));
-        }
-        if !self.more_open {
-            return;
-        }
-        self.option_row(ui, st, "Detecção de uso", "Pausa ao tirar o fone do ouvido", p::ATTR_WEAR, p::ORD_WEAR);
-        // Reprodução automática: o fone informa (ordinal 0x0A), mas recusou o attr 0x06;
-        // volta quando o comando certo for descoberto pela gravação do celular.
-        ui.add_space(4.0);
-        let name = st.name.clone().unwrap_or_else(|| "HAYLOU Flowbuds N55".into());
-        let fw = st.hop_firmware.clone().or(st.firmware.clone()).unwrap_or_else(|| "—".into());
-        ui.label(RichText::new(format!("{name}  ·  firmware {fw}")).color(DIM).size(11.0));
-    }
-
-    /// Barra de título: logo + nome, e à direita pin/fechar. Arrastável.
     /// Barra de título: logo + nome; à direita minimizar/fechar. Arrastável.
     /// A área de arrasto é criada ANTES dos botões, para os botões ficarem por cima e receberem o clique.
     fn title_bar(&mut self, ui: &mut egui::Ui, title: &str, panel: bool) {
         let w = ui.available_width();
-        let (rect, drag) = ui.allocate_exact_size(Vec2::new(w, 34.0), egui::Sense::click_and_drag());
+        let (rect, drag) = ui.allocate_exact_size(Vec2::new(w, TITLE_H), egui::Sense::click_and_drag());
         if drag.drag_started() {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
         let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        inner.add_space(12.0);
         if let Some(t) = &self.logo {
             inner.add(egui::Image::new(t).fit_to_exact_size(Vec2::splat(16.0)));
         }
         inner.label(RichText::new(title).size(14.0));
         inner.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(6.0);
             if title_button(ui, IC_CLOSE, 10.0, TEXT, if panel { "Fechar (continua na bandeja)" } else { "Fechar" }) {
                 self.mode = Mode::Hidden;
             }
@@ -1306,19 +988,56 @@ impl App {
     }
 
     fn popup_ui(&mut self, ui: &mut egui::Ui, st: &device::State) {
-        self.title_bar(ui, "Haylou Flowbuds N55", false);
-        ui.add_space(4.0);
-        battery_row(ui, &st.battery(), 28.0);
-        ui.add_space(6.0);
-        let anc = st.anc().map(|a| a.name()).unwrap_or("—");
-        let eq = st.values.get(&p::ORD_EQ).map(|v| p::eq_name(*v)).unwrap_or("—");
-        if let Some((text, color)) = &self.alert {
-            ui.label(sb(text.clone(), 14.0).color(*color));
-        } else {
-            ui.label(RichText::new(format!("Conectado  ·  Ruído: {anc}  ·  EQ: {eq}")).color(DIM).size(12.0));
+        // entra subindo de trás da barra de tarefas (a janela já está no lugar; o que anda é o conteúdo)
+        let mut rect = ui.max_rect();
+        if self.animate {
+            let t = self.shown_at.elapsed().as_secs_f32() / 0.32;
+            if t < 1.0 {
+                rect = rect.translate(vec2(0.0, rect.height() * (1.0 - stage::ease_out(t))));
+                ui.ctx().request_repaint();
+            }
         }
-        ui.add_space(4.0);
-        if row_link(ui, "Abrir painel") {
+        ui.painter().rect(rect, 8.0, BG, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+        let top = Rect::from_min_size(rect.min, vec2(rect.width(), TITLE_H));
+        put(ui, top, egui::Layout::top_down(egui::Align::Min), |ui| self.title_bar(ui, "Haylou Flowbuds N55", false));
+
+        let sr = Rect::from_min_size(rect.min + vec2(1.0, TITLE_H), vec2(rect.width() - 2.0, 92.0));
+        let anc = st.values.get(&p::ORD_ANC).copied().filter(|_| st.connected);
+        let edge = stage::doors(ui, sr, "popup", anc, true, self.animate);
+        let b = st.battery();
+        let pt = ui.painter_at(sr);
+        let split = b.left.is_some() || b.right.is_some() || b.case.is_some();
+        let single = b.single.filter(|_| !split);
+        for right in [false, true] {
+            let w = stage::bud_rect(sr.min, 75.0).width();
+            let x = if right { sr.right() - 40.0 - w } else { sr.left() + 40.0 };
+            let v = if right { b.right } else { b.left };
+            let bg = if edge > 60.0 { stage::OUT } else { stage::BG };
+            stage::bud(&pt, stage::bud_rect(pos2(x, sr.top() + 8.0), 75.0), right, single.or(v).unwrap_or(0) as f32, bg, false);
+            if single.is_none() {
+                let (x, n) = if right { (x - 5.0, "Direito") } else { (x + w + 5.0, "Esquerdo") };
+                let ax = if right { egui::Align::Max } else { egui::Align::Min };
+                stage::percent(&pt, pos2(x, sr.top() + 14.0), Align2([ax, egui::Align::Min]), v, b.charging[right as usize], 22.0);
+                label_at(&pt, pos2(x, sr.top() + 42.0), Align2([ax, egui::Align::Min]), n, 12.0, TEXT);
+            }
+        }
+        let low = match single {
+            Some(v) => format!("Fones {v}%"),
+            None => format!("Estojo {}", b.case.map(|v| format!("{v}%")).unwrap_or("—".into())),
+        };
+        label_at(&pt, pos2(sr.center().x, sr.bottom() - 3.0), Align2::CENTER_BOTTOM, &low, 12.0, TEXT);
+
+        let x = rect.left() + 12.0;
+        let y = sr.bottom() + 19.0;
+        if let Some((text, color)) = &self.alert {
+            ui.painter().text(pos2(x, y), Align2::LEFT_CENTER, text, stage::semibold(16.0), *color);
+        } else {
+            let anc = st.anc().map(|a| a.name()).unwrap_or("—");
+            let text = format!("Conectado. Ruído: {anc}. EQ: {}", self.eq_label(st));
+            label_at(ui.painter(), pos2(x, y), Align2::LEFT_CENTER, &text, 13.0, TEXT);
+        }
+        let br = Rect::from_min_max(pos2(x, rect.bottom() - 46.0), rect.max - vec2(12.0, 10.0));
+        if put(ui, br, egui::Layout::top_down(egui::Align::Min), |ui| button(ui, "Abrir painel", false, br.size())) {
             self.mode = Mode::Panel;
         }
     }
@@ -1326,104 +1045,444 @@ impl App {
     fn panel_ui(&mut self, ui: &mut egui::Ui, st: &device::State, err: Option<String>) {
         let mut st2 = st.clone();
         if let Some((ord, v, t)) = self.pending {
-            if t.elapsed() < Duration::from_secs(4) && st.values.get(&ord) != Some(&v) {
+            // o EQ vai como arquivo e demora mais para o fone confirmar
+            let wait = if ord == p::ORD_EQ { 8 } else { 4 };
+            if t.elapsed() < Duration::from_secs(wait) && st.values.get(&ord) != Some(&v) {
                 st2.values.insert(ord, v);
                 ui.ctx().request_repaint_after(Duration::from_millis(200));
             } else {
-                if st.values.get(&ord) != Some(&v) {
+                if st.connected && st.values.get(&ord) != Some(&v) {
                     self.rejected = Some((ord, Instant::now()));
                 }
                 self.pending = None;
             }
         }
         let st = &st2;
-        self.title_bar(ui, "Haylou N55", true);
+        let full = ui.max_rect();
+        ui.painter().rect(full, 8.0, BG, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+        let down = egui::Layout::top_down(egui::Align::Min);
+        put(ui, Rect::from_min_size(full.min, vec2(full.width(), TITLE_H)), down, |ui| self.title_bar(ui, "Haylou N55", true));
 
-        if !st.connected {
-            ui.add_space(24.0);
-            ui.label(sb("Procurando o fone…", 16.0));
-            ui.label(RichText::new("Tire os fones do estojo. O painel atualiza sozinho quando conectar.").color(DIM).size(12.0));
-            if let Some(e) = err {
-                ui.add_space(8.0);
-                ui.label(RichText::new(e).color(DIM).size(11.0));
+        let stage_r = Rect::from_min_size(full.min + vec2(0.0, TITLE_H), vec2(full.width(), STAGE_H));
+        self.stage_ui(ui, stage_r, st);
+        ui.painter().rect_stroke(full, 8.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+
+        let zone = Rect::from_min_max(pos2(full.left() + 16.0, stage_r.bottom() + 12.0), pos2(full.right() - 16.0, full.bottom() - FOOT_H));
+        put(ui, zone, down, |ui| {
+            if !st.connected {
+                search_ui(ui, err);
+                return;
             }
+            match self.view {
+                View::Home => self.home_ui(ui, st),
+                View::Eq => self.eq_ui(ui, st),
+                View::Touch => self.touch_ui(ui),
+                View::More => self.more_ui(ui, st),
+            }
+        });
+        if st.connected {
+            let foot = Rect::from_min_max(pos2(zone.left(), full.bottom() - FOOT_H), pos2(zone.right(), full.bottom() - 4.0));
+            put(ui, foot, egui::Layout::left_to_right(egui::Align::Center), |ui| self.foot_ui(ui, st));
+        }
+    }
+
+    /// Os dois fones, o som de fora, a bateria e a curva do equalizador.
+    fn stage_ui(&mut self, ui: &mut egui::Ui, r: Rect, st: &device::State) {
+        let anc = st.values.get(&p::ORD_ANC).copied().filter(|_| st.connected);
+        let edge = stage::doors(ui, r, "painel", anc, false, self.animate);
+        let out = ui.ctx().animate_bool_with_time(egui::Id::unique("fora-do-estojo"), st.connected, if self.animate { 0.42 } else { 0.0 });
+        let out = stage::ease_out(out);
+        let pt = ui.painter_at(r);
+        let b = st.battery();
+        let split = b.left.is_some() || b.right.is_some() || b.case.is_some();
+        let single = b.single.filter(|_| !split);
+
+        for right in [false, true] {
+            let side = right as usize;
+            let w = stage::bud_rect(r.min, 150.0).width();
+            let x = if right { r.width() - 96.0 - w } else { 96.0 };
+            let into = 166.0 * (1.0 - out) * if right { -1.0 } else { 1.0 };
+            let br = stage::bud_rect(r.min + vec2(x + into, 83.0 + 12.0 * (1.0 - out)), 150.0);
+            let v = if right { b.right } else { b.left };
+            let level = if st.connected { single.or(v).unwrap_or(0) as f32 } else { 100.0 };
+            let bg = if edge > 150.0 { stage::OUT } else { stage::BG };
+            stage::bud(&pt, br, right, level, bg, st.connected && self.view == View::Touch && self.touch_side == side);
+            if !st.connected {
+                continue;
+            }
+            let name = if right { "Direito" } else { "Esquerdo" };
+            let resp = ui.interact(br, ui.scope_id().with(("fone", side)), Sense::click());
+            focus_ring(ui, br, &resp);
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("Toques do fone {}", name.to_lowercase())).clicked()
+                && self.eq_edit.is_none()
+            {
+                self.view = View::Touch;
+                self.touch_side = side;
+            }
+            if single.is_none() {
+                let cx = if right { r.right() - 133.0 } else { r.left() + 133.0 };
+                stage::percent(&pt, pos2(cx, r.top() + 255.0), Align2::CENTER_CENTER, v, b.charging[side], 27.0);
+                label_at(&pt, pos2(cx, r.top() + 282.0), Align2::CENTER_CENTER, name, 13.0, TEXT);
+            }
+        }
+        if !st.connected || single.is_none() {
+            stage::case(&pt, r, out);
+        }
+        if !st.connected {
             return;
         }
 
-        ui.add_space(4.0);
-        battery_row(ui, &st.battery(), 22.0);
-        ui.add_space(6.0);
-        separator(ui);
-
-        section(ui, "Controle de ruído");
-        let cur = st.anc();
-        let w = (ui.available_width() - 8.0 - 6.0) / 2.0;
-        egui::Grid::new("anc").num_columns(2).spacing([6.0, 6.0]).show(ui, |ui| {
-            for (i, a) in Anc::ALL.iter().enumerate() {
-                if tile(ui, a.name(), cur == Some(*a), w, 40.0) {
-                    self.set(p::ATTR_ANC, *a as u8, p::ORD_ANC, *a as u8);
-                }
-                if i % 2 == 1 {
-                    ui.end_row();
-                }
-            }
-        });
-        ui.add_space(6.0);
-        separator(ui);
-
-        let game = st.values.get(&p::ORD_GAME) == Some(&1);
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.label(sb("Modo jogo", 14.0));
-                ui.label(RichText::new("Menos atraso no áudio").color(DIM).size(12.0));
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(10.0);
-                ui.label(RichText::new(if game { "Ligado" } else { "Desligado" }).size(13.0));
-                if toggle(ui, game) {
-                    self.set(p::ATTR_GAME, (!game) as u8, p::ORD_GAME, (!game) as u8);
-                }
-            });
-        });
-        ui.add_space(4.0);
-        separator(ui);
-
-        section(ui, "Equalizador");
-        let cur_eq = st.values.get(&p::ORD_EQ).copied();
-        let label = cur_eq.map(|v| p::eq_name(v)).unwrap_or("—");
-        let label = if cur_eq == Some(p::EQ_CUSTOM_READ) {
-            self.eq_active.clone().filter(|_| self.active_index().is_some()).unwrap_or_else(|| "Personalizado".into())
+        if anc.is_some() {
+            let g = pt.layout_no_wrap("som de fora".into(), egui::FontId::proportional(13.0), TEXT);
+            let at = pos2(r.left() + 18.0 - g.size().y / 2.0, r.center().y + g.size().x / 2.0);
+            pt.add(egui::epaint::TextShape::new(at, g, TEXT).with_angle(-std::f32::consts::FRAC_PI_2));
+        }
+        if let Some(v) = single {
+            let at = r.min + vec2(r.width() / 2.0, 264.0);
+            label_at(&pt, at - vec2(4.0, 0.0), Align2::RIGHT_CENTER, "Fones", 13.0, TEXT);
+            stage::percent(&pt, at + vec2(4.0, 0.0), Align2::LEFT_CENTER, Some(v), false, 15.0);
         } else {
-            label.to_string()
-        };
-        let r = ui.ctx().input(|i| i.viewport().outer_rect).unwrap_or(egui::Rect::from_min_size(egui::pos2(600.0, 80.0), PANEL));
-        let side_pos = egui::pos2((r.left() - EQ_WIN.x - 8.0).max(0.0), r.top());
-        if row_link(ui, &label) {
-            self.eq_win = !self.eq_win;
-            if self.eq_win {
-                self.touch_win = false;
-                self.eq_pos = side_pos;
+            let at = r.min + vec2(348.0, 264.0);
+            label_at(&pt, at, Align2::LEFT_CENTER, "Estojo", 13.0, TEXT);
+            stage::percent(&pt, at + vec2(48.0, 0.0), Align2::LEFT_CENTER, b.case, b.charging[2], 15.0);
+        }
+
+        // equalizador: a linha de um fone ao outro
+        let custom = st.values.get(&p::ORD_EQ) == Some(&p::EQ_CUSTOM_READ);
+        let active = self.active_index().filter(|_| custom);
+        let gains = self.eq_edit.as_ref().map(|e| e.gains).or(active.map(|i| self.profiles[i].gains));
+        let mid = Rect::from_min_size(r.min + vec2(200.0, 54.0), vec2(320.0, 170.0));
+        if self.view == View::Home {
+            let resp = ui.interact(mid, ui.scope_id().with("abrir-eq"), Sense::click());
+            if resp.hovered() {
+                pt.rect_filled(mid, 6.0, TEXT.gamma_multiply(0.09));
+            }
+            focus_ring(ui, mid, &resp);
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Abrir equalizador").clicked() {
+                self.view = View::Eq;
+            }
+            let bar = Rect::from_min_size(r.min + vec2(200.0, 10.0), vec2(320.0, 36.0));
+            put(ui, bar, egui::Layout::left_to_right(egui::Align::Center), |ui| self.eq_combo(ui, st));
+        } else {
+            let name = self.eq_edit.as_ref().map(|e| e.name.clone()).unwrap_or_else(|| self.eq_label(st));
+            pt.text(r.min + vec2(r.width() / 2.0, 24.0), Align2::CENTER_CENTER, name, stage::semibold(20.0), TEXT);
+        }
+        let editable = self.view == View::Eq && gains.is_some();
+        if let (true, Some(g)) = (editable, gains) {
+            self.bands_ui(ui, r, g, active);
+        }
+        // redesenha com o ganho que acabou de mudar
+        let gains = self.eq_edit.as_ref().map(|e| e.gains).or(gains);
+        stage::curve(&pt, r, gains.as_ref(), editable);
+        if gains.is_none() && st.values.contains_key(&p::ORD_EQ) {
+            let t = if custom { "Curva feita no celular" } else { "Curva definida pelo próprio fone" };
+            label_at(&pt, r.min + vec2(r.width() / 2.0, 186.0), Align2::CENTER_CENTER, t, 13.0, TEXT);
+        }
+    }
+
+    /// As 10 faixas entre os fones: arrastar, clicar ou usar as setas. Manda para o fone ao soltar.
+    fn bands_ui(&mut self, ui: &mut egui::Ui, r: Rect, gains: [i8; 10], active: Option<usize>) {
+        let filter = egui::EventFilter { vertical_arrows: true, ..Default::default() };
+        for i in 0..10 {
+            let band = Rect::from_min_size(r.min + vec2(stage::band_x(i) - stage::BAND_W / 2.0, 40.0), vec2(stage::BAND_W, 184.0));
+            let id = ui.scope_id().with(("faixa", i));
+            let resp = ui.interact(band, id, Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::ResizeVertical);
+            let mut g = gains[i];
+            let mut send = false;
+            if resp.is_pointer_button_down_on() {
+                if let Some(at) = resp.interact_pointer_pos() {
+                    g = stage::gain_at(at.y - r.top());
+                }
+            }
+            if resp.drag_stopped() || resp.clicked_by(egui::PointerButton::Primary) {
+                send = true;
+            }
+            if resp.has_focus() {
+                ui.memory_mut(|m| m.set_focus_lock_filter(id, filter));
+                let step = ui.input(|k| k.num_presses(egui::Key::ArrowUp) as i32 - k.num_presses(egui::Key::ArrowDown) as i32);
+                if step != 0 {
+                    g = (g as i32 + step).clamp(p::EQ_MIN as i32, p::EQ_MAX as i32) as i8;
+                    send = true;
+                }
+            }
+            if g != gains[i] {
+                if self.eq_edit.is_none() {
+                    let Some(a) = active else { continue };
+                    self.start_edit(a);
+                }
+                if let Some(ed) = &mut self.eq_edit {
+                    ed.gains[i] = g;
+                }
+            }
+            if let (true, Some(ed)) = (send, &mut self.eq_edit) {
+                ed.sent = true;
+                let all = ed.gains;
+                self.send_gains(all);
+            }
+            if resp.hovered() || resp.has_focus() || resp.dragged() {
+                ui.painter().rect_filled(band, 4.0, TEXT.gamma_multiply(0.11));
+            }
+            focus_ring(ui, band, &resp);
+            let txt = if g > 0 { format!("+{g}") } else { g.to_string() };
+            label_at(ui.painter(), band.center_top(), Align2::CENTER_TOP, &txt, 12.0, TEXT);
+            label_at(ui.painter(), band.center_bottom(), Align2::CENTER_BOTTOM, p::EQ_BAND_LABELS[i], 12.0, TEXT);
+        }
+    }
+
+    /// Lista com os EQs do fone e os perfis do PC, e o botão Ajustar.
+    fn eq_combo(&mut self, ui: &mut egui::Ui, st: &device::State) {
+        let cur = st.values.get(&p::ORD_EQ).copied();
+        let label = self.eq_label(st);
+        let mut pick = None;
+        ui.label(RichText::new("Equalizador").size(13.0));
+        egui::ComboBox::from_id_salt("eq").width(150.0).height(330.0).selected_text(sb(label.clone(), 14.0)).show_ui(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.spacing_mut().interact_size.y = 24.0;
+            ui.spacing_mut().button_padding.y = 2.0;
+            ui.label(RichText::new("Do fone").color(DIM).size(12.0));
+            for (name, w, r) in p::EQ_PRESETS {
+                if ui.selectable_label(cur == Some(r), name).clicked() {
+                    pick = Some(Pick::Preset(w, r));
+                }
+            }
+            if !self.profiles.is_empty() {
+                ui.label(RichText::new("Meus perfis").color(DIM).size(12.0));
+            }
+            for (i, pr) in self.profiles.iter().enumerate() {
+                if ui.selectable_label(cur == Some(p::EQ_CUSTOM_READ) && label == pr.name, &pr.name).clicked() {
+                    pick = Some(Pick::Profile(i));
+                }
+            }
+        });
+        if let Some(x) = pick {
+            self.pick_eq(x);
+        }
+        if text_button(ui, "Ajustar", false) {
+            self.view = View::Eq;
+        }
+    }
+
+    fn home_ui(&mut self, ui: &mut egui::Ui, st: &device::State) {
+        let cur = st.anc();
+        let w = (ui.available_width() - 18.0) / 4.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for (a, desc) in NOISE {
+                if noise_tile(ui, a.name(), desc, cur == Some(a), vec2(w, 60.0)) {
+                    self.set(p::ATTR_ANC, a as u8, p::ORD_ANC, a as u8);
+                }
+            }
+        });
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            let half = (ui.available_width() - 28.0) / 2.0;
+            let game = st.values.get(&p::ORD_GAME) == Some(&1);
+            let clicked = ui.allocate_ui(vec2(half, 44.0), |ui| switch_row(ui, "Modo jogo", "Menos atraso no áudio", game)).inner;
+            if clicked {
+                self.set(p::ATTR_GAME, (!game) as u8, p::ORD_GAME, (!game) as u8);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if text_button(ui, "Mais opções", false) {
+                    self.view = View::More;
+                }
+                if text_button(ui, "Toques dos fones", false) {
+                    self.view = View::Touch;
+                }
+            });
+        });
+    }
+
+    fn eq_ui(&mut self, ui: &mut egui::Ui, st: &device::State) {
+        if let Some(mut ed) = self.eq_edit.take() {
+            ui.label(RichText::new(if ed.idx.is_some() { "Editar perfil" } else { "Novo perfil" }).size(13.0));
+            let (mut zero, mut del, mut cancel, mut save) = (false, false, false, false);
+            ui.horizontal(|ui| {
+                let labels: &[&str] = if ed.idx.is_some() { &["Zerar", "Excluir", "Cancelar", "Salvar"] } else { &["Zerar", "Cancelar", "Salvar"] };
+                let w = ui.available_width() - 20.0 - labels.iter().map(|l| text_w(ui, l) + 8.0).sum::<f32>();
+                let te = ui.add(egui::TextEdit::singleline(&mut ed.name).desired_width(w).margin(vec2(8.0, 7.0)).char_limit(20));
+                save = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                zero = text_button(ui, "Zerar", false);
+                del = ed.idx.is_some() && text_button(ui, "Excluir", false);
+                cancel = text_button(ui, "Cancelar", false);
+                save |= text_button(ui, "Salvar", true);
+            });
+            ui.label(RichText::new("Arraste os pontos entre os fones. Você ouve a mudança ao soltar.").color(DIM).size(13.0));
+            let idx = ed.idx;
+            if zero {
+                ed.gains = [0; 10];
+                ed.sent = true;
+                self.send_gains(ed.gains);
+            }
+            self.eq_edit = Some(ed);
+            if cancel {
+                self.cancel_edit();
+            } else if save {
+                self.save_edit();
+            } else if let (true, Some(i)) = (del, idx) {
+                self.delete_profile(i);
+            }
+            return;
+        }
+        let cur = st.values.get(&p::ORD_EQ).copied();
+        let custom = cur == Some(p::EQ_CUSTOM_READ);
+        let active = self.active_index().filter(|_| custom);
+        let mut pick = None;
+        let mut new = false;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            const LEFT: f32 = 92.0;
+            let grid = |ui: &mut egui::Ui, title: &str, cols: usize, names: Vec<(&str, bool)>| {
+                let mut hit = None;
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                    let (r, _) = ui.allocate_exact_size(vec2(LEFT - 6.0, 32.0), Sense::hover());
+                    label_at(ui.painter(), r.left_center(), Align2::LEFT_CENTER, title, 13.0, TEXT);
+                    let w = (ui.available_width() - 8.0 - 6.0 * (cols - 1) as f32) / cols as f32;
+                    ui.vertical(|ui| {
+                        for (row, chunk) in names.chunks(cols).enumerate() {
+                            ui.horizontal(|ui| {
+                                for (c, (n, on)) in chunk.iter().enumerate() {
+                                    if button(ui, n, *on, vec2(w, 32.0)) {
+                                        hit = Some(row * cols + c);
+                                    }
+                                }
+                            });
+                        }
+                    });
+                });
+                hit
+            };
+            let presets = p::EQ_PRESETS.iter().map(|x| (x.0, cur == Some(x.2))).collect();
+            if let Some(i) = grid(ui, "Do fone", 6, presets) {
+                pick = Some(Pick::Preset(p::EQ_PRESETS[i].1, p::EQ_PRESETS[i].2));
+            }
+            let mut mine: Vec<(&str, bool)> = self.profiles.iter().enumerate().map(|(i, x)| (x.name.as_str(), active == Some(i))).collect();
+            mine.push(("Novo perfil", false));
+            if let Some(i) = grid(ui, "Meus perfis", 3, mine) {
+                if i < self.profiles.len() { pick = Some(Pick::Profile(i)) } else { new = true }
+            }
+        });
+        if let Some(x) = pick {
+            self.pick_eq(x);
+        }
+        if new {
+            self.deleted = None;
+            let gains = active.map(|i| self.profiles[i].gains).unwrap_or([0; 10]);
+            self.eq_edit = Some(EqEdit { idx: None, name: eq::new_name(&self.profiles), gains, before: cur, sent: false });
+        }
+    }
+
+    fn touch_ui(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            for (i, name) in ["Esquerdo", "Direito"].iter().enumerate() {
+                if text_button(ui, name, self.touch_side == i) {
+                    self.touch_side = i;
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if text_button(ui, "Restaurar padrão", false) {
+                    for (t, (l, r)) in p::GESTURE_DEFAULTS.iter().enumerate() {
+                        self.send_gesture(t, *l, *r);
+                    }
+                }
+            });
+        });
+        let side = self.touch_side;
+        let mut change: Option<(usize, u8)> = None;
+        let half = (ui.available_width() - 28.0) / 2.0;
+        for row in 0..2 {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 28.0;
+                for t in [row * 2, row * 2 + 1] {
+                    let cur = if side == 0 { self.gestures[t].0 } else { self.gestures[t].1 };
+                    ui.allocate_ui_with_layout(vec2(half, 34.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.set_min_width(half);
+                        ui.label(RichText::new(p::GESTURE_TYPES[t]).size(14.0));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            egui::ComboBox::from_id_salt(("toque", t, side)).width(176.0).height(320.0).selected_text(p::gesture_fun_name(cur)).show_ui(ui, |ui| {
+                                for (code, name) in p::GESTURE_FUNS {
+                                    if ui.selectable_label(cur == code, name).clicked() && cur != code {
+                                        change = Some((t, code));
+                                    }
+                                }
+                            });
+                        });
+                    });
+                }
+            });
+        }
+        if let Some((t, code)) = change {
+            let (mut l, mut r) = self.gestures[t];
+            if side == 0 { l = code } else { r = code }
+            self.send_gesture(t, l, r);
+        }
+    }
+
+    /// "Mais opções": recursos que o fone informa e "sobre".
+    fn more_ui(&mut self, ui: &mut egui::Ui, st: &device::State) {
+        // Reprodução automática: o fone informa (ordinal 0x0A), mas recusou o attr 0x06;
+        // volta quando o comando certo for descoberto pela gravação do celular.
+        self.option_row(ui, st, "Detecção de uso", "Pausa ao tirar o fone do ouvido", p::ATTR_WEAR, p::ORD_WEAR);
+        ui.add_space(6.0);
+        let name = st.name.clone().unwrap_or_else(|| "HAYLOU Flowbuds N55".into());
+        let fw = st.hop_firmware.clone().or(st.firmware.clone()).unwrap_or_else(|| "—".into());
+        ui.label(RichText::new(format!("{name}, firmware {fw}")).color(DIM).size(13.0));
+        let hk = if self.hotkey_label.is_empty() { "O ícone da bandeja" } else { &self.hotkey_label };
+        ui.label(RichText::new(format!("{hk} abre e fecha. O app continua na bandeja.")).color(DIM).size(13.0));
+    }
+
+    /// Rodapé: Voltar à esquerda, aviso do momento à direita.
+    fn foot_ui(&mut self, ui: &mut egui::Ui, st: &device::State) {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        if self.view != View::Home && self.eq_edit.is_none() {
+            if text_button(ui, "Voltar", false) {
+                self.view = View::Home;
+            }
+            let active = self.active_index().filter(|_| st.values.get(&p::ORD_EQ) == Some(&p::EQ_CUSTOM_READ));
+            if let (View::Eq, Some(i)) = (self.view, active) {
+                if text_button(ui, "Editar perfil", false) {
+                    self.start_edit(i);
+                }
             }
         }
-        ui.add_space(6.0);
-        separator(ui);
-
-        if row_link(ui, "Toques dos fones") {
-            self.touch_win = !self.touch_win;
-            if self.touch_win {
-                self.eq_win = false;
-                self.eq_edit = None;
-                self.touch_pos = side_pos;
-            }
+        let recent = |t: Instant, s: u64| t.elapsed() < Duration::from_secs(s);
+        let mut undo = false;
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let (text, color) = if self.rejected.is_some_and(|(_, t)| recent(t, 6)) {
+                ("O fone não aceitou essa mudança", YELLOW)
+            } else if self.deleted.as_ref().is_some_and(|d| recent(d.2, 8)) {
+                undo = text_button(ui, "Desfazer", false);
+                ("Perfil excluído", DIM)
+            } else if self.saved.is_some_and(|t| recent(t, 4)) {
+                ("Perfil salvo", DIM)
+            } else if self.touch_sent.is_some_and(|t| recent(t, 4)) {
+                ("Enviado ao fone", DIM)
+            } else {
+                return;
+            };
+            ui.label(RichText::new(text).color(color).size(13.0));
+            ui.ctx().request_repaint_after(Duration::from_millis(500));
+        });
+        if undo {
+            self.undo_delete();
         }
-        ui.add_space(6.0);
-        separator(ui);
-        self.more_ui(ui, st);
+    }
+}
 
-        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-            let hk = if self.hotkey_label.is_empty() { "Ícone da bandeja".to_string() } else { self.hotkey_label.clone() };
-            ui.label(RichText::new(format!("{hk} abre e fecha  ·  o app continua na bandeja")).color(DIM).size(11.0));
+/// Painel sem o fone: o que fazer, e o aviso original guardado.
+fn search_ui(ui: &mut egui::Ui, err: Option<String>) {
+    let unpaired = err.as_deref().is_some_and(|e| e.contains("pareado"));
+    ui.label(sb("Procurando o fone…", 22.0));
+    ui.label(RichText::new(if unpaired {
+        "O Windows ainda não conhece este N55. Pareie o fone nas configurações de Bluetooth e volte aqui."
+    } else {
+        "Tire os fones do estojo. O painel atualiza sozinho quando conectar."
+    }).size(14.0));
+    if unpaired && text_button(ui, "Abrir Bluetooth do Windows", true) {
+        sys::open_bluetooth_settings();
+    }
+    if let Some(e) = err {
+        egui::CollapsingHeader::new(RichText::new("Ver o aviso original").color(DIM).size(13.0)).id_salt("aviso").show(ui, |ui| {
+            ui.label(RichText::new(e).color(DIM).size(12.0));
         });
     }
 }

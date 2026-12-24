@@ -6,4 +6,5 @@ pub mod device;
 pub mod eq;
 pub mod protocol;
 pub mod rfcomm;
+pub mod stage;
 pub mod sys;

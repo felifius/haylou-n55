@@ -14,6 +14,9 @@ fn main() {
         std::process::exit(haylou_n55::cli::run(cli));
     }
     if haylou_n55::sys::already_running() {
+        if !background {
+            let _ = haylou_n55::bridge::send("abrir"); // clicou no atalho com o app já na bandeja
+        }
         return;
     }
     haylou_n55::sys::first_run_autostart();

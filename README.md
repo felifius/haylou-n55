@@ -8,14 +8,15 @@ App não oficial, feito por um usuário do fone. Não tem ligação com a Haylou
 
 O que vem:
 
-- `haylou-n55.exe` — fica na bandeja (canto direito da barra de tarefas), mostra um popup quando o fone conecta, inicia com o Windows. Clique no ícone ou `Ctrl+Alt+G` abre o painel.
+- `haylou-n55.exe` — fica na bandeja (canto direito da barra de tarefas), mostra um popup quando o fone conecta, inicia com o Windows. Clique no ícone, no atalho do Menu Iniciar ou `Ctrl+Alt+G` abre o painel.
+  O painel é o desenho dos dois fones: o azul nas laterais é o som de fora (modo de ruído), a linha entre eles é o equalizador e cada fone esvazia com a bateria.
 - **Widget da Xbox Game Bar** (`Win+G` → Widgets → Haylou N55): bateria, ruído, modo jogo e EQ. Fala com o fone através do `haylou-n55.exe` (named pipe `\\.\pipe\HaylouN55`, plano B TCP `127.0.0.1:47555`).
 - `n55.exe` — linha de comando (`n55 status`, `n55 anc adaptativo`, `n55 eq grave`, `n55 watch`).
 - Equalizador com perfis: os 6 padrões do fone e perfis próprios de 10 faixas (31 Hz a 16 kHz), guardados no PC.
 
 ## Estrutura
 
-- `src/` — app em Rust (bandeja, popup, painel, CLI, protocolo, RFCOMM).
+- `src/` — app em Rust (bandeja, popup, painel, CLI, protocolo, RFCOMM). O desenho dos fones fica em `src/stage.rs` e, no widget, em `widget/HaylouN55Widget/Bud.cs`.
 - `widget/` — widget da Game Bar (C# UWP, `Microsoft.Gaming.XboxGameBar`).
 - `install/` — instalador (`instalar.bat`).
 - `python/` — protótipo original em Python usado para descobrir o protocolo.
@@ -23,7 +24,7 @@ O que vem:
 
 ## Ponte local (widget ↔ app)
 
-Uma linha de texto ida, uma linha de JSON volta: `state`, `anc 0|1|2|4`, `game 0|1`, `eq padrão|pop|grave|rock|suave|clássico|personalizado`.
+Uma linha de texto ida, uma linha de JSON volta: `state`, `abrir`, `anc 0|1|2|4`, `game 0|1`, `eq padrão|pop|grave|rock|suave|clássico|personalizado`.
 
 ## Protocolo (confirmado no N55 em 09/12/2026)
 - Bluetooth clássico, RFCOMM **canal 11**: protocolo HOP da Haylou (o mesmo do S30 Pro).
